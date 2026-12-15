@@ -88,27 +88,22 @@ class _CooldownMixin:
         log.warning("%s paused for %ds: %s", self.LABEL, self.COOLDOWN_SECS, reason)
 
 
-# ─── Edge TTS endpoint safety net (rany2/edge-tts issue #490 / PR #491) ───────
-# Background: on 10 Oct 2026 Microsoft changed Edge's Read Aloud service (new
-# host api.msedgeservices.com, new Sec-MS-GEC token scheme), so edge-tts <= 7.2.8
-# got HTTP 403 on the handshake.  Upstream fixed it in edge-tts 7.3.1 by
-# replacing the token generator (version prefix "2-"); updating is the
-# recommended fix and this patch is NOT needed on 7.3.1 or newer.
-#
-# It is kept as a dormant safety net for two cases: rolling back to 7.2.8, or
-# Microsoft moving the endpoint again.  On <= EDGE_PATCH_MAX_VERSION it mirrors
-# exactly what PR #491 changes — WSS_URL only — by patching the library's
-# constant at runtime, in memory only (nothing inside the venv is edited).
-# Everything else stays legacy on purpose, as in the PR: the legacy token (sent
-# as Ocp-Apim-Subscription-Key), the legacy Sec-MS-GEC / Sec-MS-GEC-Version and
-# the legacy User-Agent headers are accepted by the new host, and VOICE_LIST
-# still answers on the old one.
-# On any newer release it switches itself off so it can never override the
-# upstream fix (the log shows "EdgeTTS endpoint patch skipped").
+# ─── Edge TTS endpoint workaround (rany2/edge-tts issue #490 / PR #491) ───────
+# Microsoft moved Edge's Read Aloud synthesis from speech.platform.bing.com to
+# api.msedgeservices.com, so edge-tts 7.2.8 gets HTTP 403 on the handshake.
+# Until upstream releases PR #491 we mirror exactly what that PR changes —
+# WSS_URL only — by patching the library's constant at runtime, in memory only
+# (nothing inside the venv is edited).  Everything else stays legacy on
+# purpose, as in the PR: the legacy token (sent as Ocp-Apim-Subscription-Key),
+# the legacy Sec-MS-GEC / Sec-MS-GEC-Version and the legacy User-Agent headers
+# are accepted by the new host, and VOICE_LIST still answers on the old one.
+# The patch only applies to edge-tts <= EDGE_PATCH_MAX_VERSION; once you
+# upgrade to a newer release (presumably the upstream fix) it switches itself
+# off so it can never override the real solution.
 #   READALOUD_EDGE_PATCH=0      disable the patch
 #   READALOUD_EDGE_PATCH=force  apply it regardless of edge-tts version
-#                               (on 7.3.1+ this pairs the new host with the v2
-#                               token, which is untested — last resort only)
+EDGE_NEW_BASE_URL   = "api.msedgeservices.com/tts/cognitiveservices"
+EDGE_FALLBACK_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
 
 EDGE_PATCH_MAX_VERSION = (7, 2, 8)
 
@@ -1270,8 +1265,6 @@ DEFAULT_KEYBINDS: Dict[str, str] = {
     "next_chapter":  "n",
     "prev_chapter":  "p",
     "cycle_speed":   "s",
-    "skip_fwd":      "]",
-    "skip_back":     "[",
     # Navigation
     "toggle_nav":    "\\",
     "goto_chapter":  "g",
@@ -2387,60 +2380,6 @@ class TUI:
         # Prime the next PRELOAD_AHEAD chapters in background
         self._preload.prime(self.chapters, self.ch_idx, engine, voice, speed)
 
-    def _skip_sentences(self, delta: int):
-        """Jump forward (delta>0) or backward (delta<0) by |delta| sentences.
-        Uses seek() to restart ffplay at the target timestamp — no re-synthesis.
-        Falls back to re-synthesis only when no timing map is available.
-        Only active while playing or paused.
-        """
-        if self.player.state not in ("playing", "paused"):
-            return
-        _, text = self.chapters[self.ch_idx]
-        sentences = re.split(r'(?<=[.!?])\s+', text)
-        if not sentences:
-            return
-
-        # Build cumulative char offsets for each sentence
-        offsets: List[int] = []
-        pos = 0
-        for s in sentences:
-            offsets.append(pos)
-            pos += len(s) + 1
-
-        # Find current sentence from est_char_pos
-        cur_pos = self.player.est_char_pos
-        cur_idx = 0
-        for i, off in enumerate(offsets):
-            if off <= cur_pos:
-                cur_idx = i
-            else:
-                break
-        target_idx  = max(0, min(len(sentences) - 1, cur_idx + delta))
-        target_char = offsets[target_idx]
-        log.info("skip_sentences delta=%d cur=%d target=%d char=%d",
-                 delta, cur_idx, target_idx, target_char)
-
-        tm = self.player._timing_map
-        if tm:
-            # Reverse-lookup: find playback time for target char offset
-            # Walk the timing map forward until we pass target_char
-            target_secs = 0.0
-            for (t, c) in tm:
-                if c <= target_char:
-                    target_secs = t
-                else:
-                    break
-            self.player.seek(target_secs)
-        else:
-            # No timing map (e.g. still loading) — fall back to re-synthesis
-            engine, voice = self._resolve_engine()
-            speed  = SPEEDS[self.cfg["speed_index"]]
-            target_text = " ".join(sentences[target_idx:])
-            self.player.stop()
-            self.player.chapter_len  = len(text)
-            self.player.est_char_pos = target_char
-            self.player.play(target_text, voice, speed, engine)
-
     # ── Text helpers ──────────────────────────────────────────────────────────
 
     def _invalidate(self):
@@ -3048,9 +2987,8 @@ class TUI:
                 bm     = bms[idx]
                 chi    = bm["chapter"]
                 ctitle = self.chapters[chi][0] if chi < len(self.chapters) else "?"
-                num    = f"ch{chi+1:>3}"
-                disp   = ctitle[:width-8]
-                line   = f" {num} {disp}"
+                disp   = ctitle[:max(1, width-2)]
+                line   = f" {disp}"
                 if idx == self.rp_sel and focused:
                     self._sa(y, left, line.ljust(width)[:width], self._cp("sel", bold=True))
                 else:
@@ -3075,15 +3013,15 @@ class TUI:
         KEYS = [
             ("Space",    "play / pause"),   ("Enter",    "play chapter"),
             ("n",        "next chapter"),   ("p",        "prev chapter"),
-            ("[/]",      "skip sentence"),  ("s",        "cycle speed"),
+            ("g",        "goto chapter"),   ("s",        "cycle speed"),
             ("\\",       "navigation"),     ("Tab",      "cycle focus"),
             ("v",        "voices"),         ("B",        "bookmarks"),
             ("b",        "add bookmark"),   ("q",        "quotes"),
-            ("c",        "save quote"),     ("g",        "goto chapter"),
-            ("f",        "search"),         ("a",        "text align"),
-            ("t",        "theme"),          ("h",        "highlight"),
-            ("z",        "auto-scroll"),    ("Bksp",     "close panel"),
-            ("C+scroll", "zoom"),           ("Esc",      "quit"),
+            ("c",        "save quote"),     ("f",        "search"),
+            ("a",        "text align"),     ("t",        "theme"),
+            ("h",        "highlight"),      ("z",        "auto-scroll"),
+            ("Bksp",     "close panel"),    ("C+scroll", "zoom"),
+            ("Esc",      "quit"),
         ]
         col_w   = 22   # [Space] = 7 chars key + 1 space + up to 14 for label
         cols    = 4
@@ -3452,12 +3390,6 @@ class TUI:
                 self.ch_idx -= 1
                 self._invalidate(); self._play()
             return
-
-        if kb(key, "skip_fwd"):
-            self._skip_sentences(+1); return
-
-        if kb(key, "skip_back"):
-            self._skip_sentences(-1); return
 
         if kb(key, "cycle_speed"):
             was = self.player.state in ("playing","paused","loading","generating")
