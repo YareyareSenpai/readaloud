@@ -5,6 +5,7 @@ Backends: edge-tts, azure (online), kokoro, piper, f5-tts (offline)
 Deps: ebooklib + edge-tts (pip, in the venv), ffmpeg/ffplay; mpv optional (preferred player); Azure needs only a key
 Usage: readaloud [file]   or just `readaloud` for file picker
        readaloud --debug  to start with debug overlay on
+       readaloud --gen-lexicon book.epub  build pronunciation entries from a book (same as the L key)
 
 Reading Scenarios (auto-selected by panel visibility):
   Scenario 1 — both panels visible     → 1 bordered reading column (tight space)
@@ -1331,6 +1332,7 @@ DEFAULT_KEYBINDS: Dict[str, str] = {
     "save_quote":    "c",
     "add_bookmark":  "b",
     "export":        "E",
+    "export_lexicon": "L",
     # Meta
     "help":          "f1",
     "toggle_debug":  "?",
@@ -1428,6 +1430,7 @@ HELP_SECTIONS = [
         ("add_bookmark", "Bookmark the current chapter"),
         ("save_quote",   "Save the current sentence as a quote"),
         ("export",       "Export the chapter as an mp3"),
+        ("export_lexicon", "Generate pronunciation lexicon from this book"),
     ]),
     ("OTHER", [
         ("help",         "This key reference"),
@@ -1728,6 +1731,270 @@ def apply_lexicon(text: str):
         return os_ if p < ne else p + cum[k]
 
     return "".join(out), remap
+
+
+# ─── Lexicon generator ────────────────────────────────────────────────────────
+# Scans the open book and proposes lexicon entries for Chinese (pinyin) names.
+# Names are read syllable by syllable, so one entry per syllable ("Zhao" →
+# "Jow") covers every name built from it.  A syllable that is also an English
+# word ("Song", "Pan", "Sun") is not used on its own; only the multi-syllable
+# phrases it appears in ("Song Zi", "Sun Yao") are emitted.  Capitalised words
+# that are NOT pinyin (invented or Western names) are listed in a review file
+# for hand-editing — guessing those would be wrong more often than right.
+
+_PINYIN = frozenset("""
+a ai an ang ao ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu
+ca cai can cang cao ce cen ceng cha chai chan chang chao che chen cheng chi chong
+chou chu chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo
+da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan
+dui dun duo e ei en eng er fa fan fang fei fen feng fo fou fu
+ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo
+ha hai han hang hao he hei hen heng hong hou hu hua huai huan huang hui hun huo
+ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun
+ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo
+la lai lan lang lao le lei leng li lia lian liang liao lie lin ling liu long lou lu
+luan lun luo ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu
+na nai nan nang nao ne nei nen neng ni nian niang niao nie nin ning niu nong nou nu
+nuan nuo o ou pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu
+qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun
+ran rang rao re ren reng ri rong rou ru ruan rui run ruo
+sa sai san sang sao se sen seng sha shai shan shang shao she shei shen sheng shi shou
+shu shua shuai shuan shuang shui shun shuo si song sou su suan sui sun suo
+ta tai tan tang tao te teng ti tian tiao tie ting tong tou tu tuan tui tun tuo
+wa wai wan wang wei wen weng wo wu
+xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun
+ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun
+za zai zan zang zao ze zei zen zeng zha zhai zhan zhang zhao zhe zhei zhen zheng zhi
+zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo
+""".split())
+
+_PY_INITIALS = ("zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k",
+                "h", "j", "q", "x", "r", "z", "c", "s")
+_PY_ONSET = {"zh": "j", "ch": "ch", "sh": "sh", "q": "ch", "x": "sh", "z": "dz", "c": "ts"}
+# Syllables with no consonant initial, or written with y-/w-.
+_PY_FIXED = {
+    "a": "ah", "ai": "eye", "an": "ahn", "ang": "ahng", "ao": "ow", "e": "uh",
+    "ei": "ay", "en": "un", "eng": "ung", "er": "ar", "o": "oh", "ou": "oh",
+    "ya": "yah", "yan": "yen", "yang": "yahng", "yao": "yow", "ye": "yeh",
+    "yi": "yee", "yin": "yin", "ying": "ying", "yo": "yoh", "yong": "yohng",
+    "you": "yoh", "yu": "yoo", "yuan": "yoo-en", "yue": "yoo-eh", "yun": "yoon",
+    "wa": "wah", "wai": "wye", "wan": "wahn", "wang": "wahng", "wei": "way",
+    "wen": "wun", "weng": "wung", "wo": "woh", "wu": "woo",
+}
+_PY_FINALS = {
+    "a": "ah", "an": "ahn", "ang": "ahng", "ao": "ow", "e": "uh", "ei": "ay",
+    "en": "un", "eng": "ung", "ia": "yah", "ian": "yen", "iang": "yahng",
+    "iao": "yow", "ie": "yeh", "in": "in", "ing": "ing", "iong": "yohng",
+    "iu": "yoh", "o": "oh", "ong": "ohng", "ou": "oh", "u": "oo", "ua": "wah",
+    "uai": "wye", "uan": "wahn", "uang": "wahng", "ui": "way", "un": "wun",
+    "uo": "woh",
+}
+_PY_AI = {"b": "buy", "p": "pie", "m": "my", "d": "dye", "t": "tye", "n": "nye",
+          "l": "lye", "g": "guy", "k": "kye", "h": "hi", "zh": "jye", "ch": "chye",
+          "sh": "shy", "z": "dzye", "c": "tsye", "s": "sye", "r": "rye"}
+# After j / q / x the letter u is really ü.
+_PY_JQX = {"u": "yoo", "uan": "wen", "ue": "weh", "un": "wun"}
+# Hand-tuned exceptions to the rules above (lower-case syllable → respelling).
+_PY_OVERRIDES = {"zhen": "juhn"}      # "jun" would be read as the month "Jun"
+# Capitalised words that look like pinyin but must always be respelled, even
+# though their lower-case form is common ("gu worm", "gu master").
+_LG_FORCE = {"Gu"}
+# English words that are valid pinyin; never build phrases around them.
+_LG_STOP = {"A", "An", "He", "She", "You"}
+# Abbreviations that would only clutter the review file.
+_LG_SKIP_REVIEW = {"Mr", "Mrs", "Ms", "Dr", "St", "Jr", "Sr", "Mt", "Prof", "Vs"}
+
+_LG_TOKEN = re.compile(r"[A-Za-z]+(?:['\u2019][A-Za-z]+)?")
+
+
+def pinyin_respell(syl: str) -> str:
+    """Respell one pinyin syllable (any case) the way English TTS should say it.
+    Returns '' if `syl` is not a valid pinyin syllable."""
+    s = syl.lower()
+    if s not in _PINYIN:
+        return ""
+    if s in _PY_OVERRIDES:
+        out = _PY_OVERRIDES[s]
+    elif s in _PY_FIXED:
+        out = _PY_FIXED[s]
+    else:
+        ini = next((i for i in _PY_INITIALS if s.startswith(i)), "")
+        fin = s[len(ini):]
+        if fin == "ai":
+            out = _PY_AI.get(ini, "") or ""
+            return out.capitalize() if out else ""
+        if fin == "i":
+            body = "ur" if ini in ("zh", "ch", "sh", "r") else "uh" if ini in ("z", "c", "s") else "ee"
+        elif ini in ("j", "q", "x") and fin in _PY_JQX:
+            body = _PY_JQX[fin]
+        else:
+            body = _PY_FINALS.get(fin, "")
+        if not body:
+            return ""
+        out = _PY_ONSET.get(ini, ini) + body
+    return out[:1].upper() + out[1:]
+
+
+def generate_lexicon(chapters, existing=None, progress=None,
+                     min_syl: int = 3, min_phrase: int = 5,
+                     min_share: float = 0.97, review_min: int = 15):
+    """Scan `chapters` [(title, text), ...] and propose lexicon entries.
+
+    Returns (entries, review, stats):
+      entries  {"Zhao": "Jow", "Sun Yao": "Swun Yow", ...}   new keys only
+      review   [(word, count), ...]  capitalised non-pinyin words, most frequent first
+      stats    dict of counts for the status line
+    `existing` is the current lexicon mapping (keys already present are skipped)."""
+    from collections import Counter
+    existing = existing or {}
+    cap_mid, cap_any, lower, phrases = Counter(), Counter(), Counter(), Counter()
+    ends = set(".!?\u2026:")
+    n = len(chapters)
+
+    for ci, (_title, text) in enumerate(chapters):
+        if progress and ci % 25 == 0:
+            progress(ci, n)
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            prev, start, run = 0, True, []
+            for m in _LG_TOKEN.finditer(line):
+                gap = line[prev:m.start()].strip()
+                prev = m.end()
+                if gap:
+                    run = []
+                    if any(c in ends for c in gap):
+                        start = True
+                w = m.group(0).replace("\u2019", "'")
+                if w.endswith("'s"):
+                    w = w[:-2]
+                if w[0].isupper() and len(w) > 1 and not w.isupper():
+                    cap_any[w] += 1
+                    if not start:
+                        cap_mid[w] += 1
+                    if w.lower() in _PINYIN:
+                        run.append(w)
+                        for k in (2, 3, 4):
+                            if len(run) >= k:
+                                phrases[" ".join(run[-k:])] += 1
+                        if len(run) > 4:
+                            run = run[-4:]
+                    else:
+                        run = []
+                else:
+                    if w[0].islower():
+                        lower[w] += 1
+                    run = []        # (single capitals and ALL-CAPS words land here too)
+                start = False
+    if progress:
+        progress(n, n)
+
+    def share(w):
+        return cap_mid[w] / (cap_mid[w] + lower.get(w.lower(), 0) or 1)
+
+    accepted, ambiguous = set(), set()
+    for w, c in cap_mid.items():
+        if c < min_syl or w.lower() not in _PINYIN:
+            continue
+        if w in _LG_FORCE or share(w) >= min_share:
+            accepted.add(w)
+        elif w not in _LG_STOP:
+            ambiguous.add(w)
+
+    entries = {}
+    for w in sorted(accepted):
+        resp = pinyin_respell(w)
+        if resp and resp != w and w not in existing:
+            entries[w] = resp
+    n_syl = len(entries)
+    for p, c in sorted(phrases.items(), key=lambda t: -t[1]):
+        if c < min_phrase or p in existing:
+            continue
+        words = p.split()
+        if (any(w in ambiguous for w in words)
+                and all(w in accepted or w in ambiguous for w in words)):
+            entries[p] = " ".join(pinyin_respell(w) for w in words)
+    n_phr = len(entries) - n_syl
+
+    known = {w for k in existing for w in k.split()}
+    review = sorted(((w, c) for w, c in cap_mid.items()
+                     if c >= review_min and w.lower() not in _PINYIN
+                     and w not in _LG_SKIP_REVIEW
+                     and share(w) >= min_share and w not in known),
+                    key=lambda t: -t[1])
+    stats = {"chapters": n, "syllables": n_syl, "phrases": n_phr, "review": len(review)}
+    return entries, review, stats
+
+
+def merge_lexicon_file(entries: dict, label: str = "") -> int:
+    """Add `entries` to LEXICON_PATH without touching what is already there
+    (existing keys, values and _comment keys are kept).  Backs the old file up
+    to lexicon.json.bak first.  Returns the number of entries added."""
+    current: dict = {}
+    if LEXICON_PATH.exists():
+        current = json.loads(LEXICON_PATH.read_text(encoding="utf-8"))   # corrupt → raises, nothing overwritten
+        if not isinstance(current, dict):
+            raise ValueError("lexicon.json root is not an object")
+    added = {k: v for k, v in entries.items() if k not in current}
+    if not added:
+        return 0
+    if LEXICON_PATH.exists():
+        shutil.copy2(LEXICON_PATH, LEXICON_PATH.with_suffix(".json.bak"))
+    current[f"_generated from {label or 'a book'} ({time.strftime('%Y-%m-%d')})"] = f"{len(added)} entries below"
+    current.update(added)
+    tmp = LEXICON_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(current, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, LEXICON_PATH)
+    return len(added)
+
+
+def write_lexicon_review(review, stem: str) -> Optional[Path]:
+    """Write the capitalised non-pinyin words (invented / Western names) to a
+    text file next to the lexicon, for hand-editing.  Returns the path."""
+    if not review:
+        return None
+    path = CONFIG_DIR / f"lexicon-review-{re.sub(r'[^A-Za-z0-9._-]+', '_', stem)[:60]}.txt"
+    lines = [f"# Capitalised words in '{stem}' that are not pinyin: invented or Western",
+             "# names (and English lore terms).  Add the ones TTS mispronounces to",
+             "# lexicon.json as  \"Word\": \"respelling\".",
+             "# word<TAB>mid-sentence count"]
+    lines += [f"{w}\t{c}" for w, c in review[:400]]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def lexgen_cli(path: str) -> int:
+    """`readaloud --gen-lexicon book.epub` — headless version of the L key."""
+    if not os.path.exists(path):
+        print(f"File not found: {path}"); return 1
+    parser = _EXT_PARSER.get(Path(path).suffix.lower())
+    if parser is None:
+        print(f"Unsupported format: {Path(path).suffix}"); return 1
+    print(f"Parsing {Path(path).name}…", flush=True)
+    try:
+        chapters = parser(path)
+    except ImportError as e:
+        print(f"Missing dependency: {e}"); return 1
+    except Exception as e:
+        print(f"Parse error: {e}"); log.exception("lexicon parse error"); return 1
+    if not chapters:
+        print("No readable chapters found."); return 1
+
+    def prog(i, n):
+        print(f"\rScanning… {i}/{n}", end="", flush=True)
+
+    try:
+        entries, review, stats = generate_lexicon(chapters, _lexicon()[1], prog)
+        print()
+        added = merge_lexicon_file(entries, Path(path).stem)
+        rp = write_lexicon_review(review, Path(path).stem)
+    except Exception as e:
+        print(f"\nLexicon generation failed: {e}"); log.exception("lexicon generation failed"); return 1
+    print(f"Added {added} entries ({stats['syllables']} syllables, {stats['phrases']} phrases) → {LEXICON_PATH}")
+    if rp:
+        print(f"{stats['review']} non-pinyin names for review → {rp}")
+    return 0
 
 
 # ─── Chapter synthesis (shared by live playback, preloading and export) ───────
@@ -3051,6 +3318,7 @@ class TUI:
         self._skip_first  = 0.0
         self._lower: Optional[List[str]] = None
         self._exporting   = False
+        self._lexgen_running = False
         self._ctl_q: "queue.Queue[str]" = queue.Queue()
         self._ctl         = None
         self._ctl_err     = ""
@@ -3450,6 +3718,37 @@ class TUI:
                 self._exporting = False
                 if tmp:
                     shutil.rmtree(tmp, ignore_errors=True)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _export_lexicon(self):
+        """Scan the whole open book for names and merge pronunciation entries
+        into lexicon.json (existing entries are never changed)."""
+        if self._lexgen_running:
+            self._toast("Lexicon scan already running…"); return
+        self._lexgen_running = True
+        chapters = list(self.chapters)
+        stem = Path(self.filename).stem
+        self._toast("Scanning book for names…", 600)
+
+        def work():
+            try:
+                def prog(i, n):
+                    self._toast(f"Scanning for names… {i}/{n}", 600)
+                entries, review, stats = generate_lexicon(chapters, _lexicon()[1], prog)
+                added = merge_lexicon_file(entries, stem)
+                rp = write_lexicon_review(review, stem)
+                if added and self.player.state in ("idle", "done", "error"):
+                    self._preload.invalidate()      # warm chapters were spoken with the old lexicon
+                msg = f"Lexicon: +{added} entries → {LEXICON_PATH}"
+                if rp:
+                    msg += f"   {stats['review']} names to review → {rp}"
+                self._toast(msg, 20)
+            except Exception as e:
+                log.exception("lexicon generation failed")
+                self._toast(f"Lexicon failed: {e}", 10)
+            finally:
+                self._lexgen_running = False
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -4758,6 +5057,9 @@ class TUI:
         if kb(key, "export"):
             self._export_chapter(); return
 
+        if kb(key, "export_lexicon"):
+            self._export_lexicon(); return
+
         if kb(key, "text_search"):
             self._search_text(); return
 
@@ -5290,6 +5592,11 @@ def main():
     os.environ.setdefault("ESCDELAY", "25")
     if "--ctl" in sys.argv:                       # remote-control a running instance
         sys.exit(ctl_main([a for a in sys.argv[1:] if a != "--ctl"]))
+    if "--gen-lexicon" in sys.argv:              # headless: build lexicon.json from a book
+        files = [a for a in sys.argv[1:] if not a.startswith("--")]
+        if not files:
+            print("Usage: readaloud --gen-lexicon book.epub"); sys.exit(2)
+        sys.exit(lexgen_cli(files[0]))
     check_deps()
     cfg = load_config()
     set_player_pref(cfg.get("player", "auto"))

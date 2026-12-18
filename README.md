@@ -30,7 +30,7 @@ Follows your terminal colour scheme out of the box. Tiling-friendly — resize t
 - **Resume where you stopped** — the sentence you were on is remembered per book; `Space` continues from there, `Enter` restarts the chapter
 - **Sleep timer** — `T` cycles 15 / 30 / 45 / 60 minutes / end of chapter; the countdown shows in the footer
 - **Full-text search** — `/` searches the text of the whole book and plays from the hit; `f` still searches chapter titles
-- **Pronunciation lexicon** — a small `lexicon.json` rewrites names and odd words for the TTS engine only; the screen text and the highlight are untouched
+- **Pronunciation lexicon** — a small `lexicon.json` rewrites names and odd words for the TTS engine only; the screen text and the highlight are untouched; `L` (or `readaloud --gen-lexicon book.epub`) scans the open book and generates entries for pinyin names automatically
 - **Export** — `E` saves the current chapter as a tagged mp3; `e` in the quotes panel exports your quotes to Markdown
 - **Remote control and MPRIS** — `readaloud --ctl toggle` (or media keys / `playerctl` / Waybar via MPRIS) drives a running instance without focusing the terminal; ready-made Hyprland binds below
 - **Automatic online fallback** — if Edge TTS or Azure TTS is refused (HTTP 401/403/429) or unreachable, readaloud pauses that engine for about two minutes, switches to Kokoro (or Piper if a model is present), and shows the real reason in the footer; the header marks the fallback engine with `*` (e.g. `[Kokoro*]`)
@@ -272,6 +272,7 @@ readaloud README.md         # Markdown
 readaloud book.epub --debug # start with debug overlay
 
 readaloud --ctl toggle      # control a running instance (see Remote Control)
+readaloud --gen-lexicon book.epub   # build lexicon entries from a book, no TUI (see Pronunciation Lexicon)
 ```
 
 Reopening a book puts you back on the chapter you left; press `Space` to continue from the sentence you stopped on.
@@ -341,6 +342,7 @@ Press `F1` in the app for this list. Every key can be remapped (see [Remapping k
 | Key | Action |
 |-----|--------|
 | `E` | Export the current chapter as an mp3 |
+| `L` | Generate pronunciation lexicon entries from this book (see [Pronunciation Lexicon](#pronunciation-lexicon)) |
 
 ### Other
 
@@ -368,7 +370,7 @@ Add a `"keybinds"` object to `config.json`; only the actions you list change. Va
 "keybinds": { "quit": "q", "panel_quotes": "Q", "skip_fwd": ".", "skip_back": "," }
 ```
 
-Actions: `play_pause`, `play_chapter`, `next_chapter`, `prev_chapter`, `cycle_speed`, `skip_fwd`, `skip_back`, `sleep_timer`, `toggle_nav`, `goto_chapter`, `search`, `text_search`, `cycle_focus`, `cycle_align`, `cycle_theme`, `toggle_hl`, `toggle_auto`, `panel_voices`, `panel_bmarks`, `panel_quotes`, `close_panel`, `save_quote`, `add_bookmark`, `export`, `help`, `toggle_debug`, `quit`.
+Actions: `play_pause`, `play_chapter`, `next_chapter`, `prev_chapter`, `cycle_speed`, `skip_fwd`, `skip_back`, `sleep_timer`, `toggle_nav`, `goto_chapter`, `search`, `text_search`, `cycle_focus`, `cycle_align`, `cycle_theme`, `toggle_hl`, `toggle_auto`, `panel_voices`, `panel_bmarks`, `panel_quotes`, `close_panel`, `save_quote`, `add_bookmark`, `export`, `export_lexicon`, `help`, `toggle_debug`, `quit`.
 
 ---
 
@@ -403,6 +405,22 @@ Names and made-up words are often mispronounced. Create `~/.config/readaloud/lex
 
 - Replacements are **whole-word and case-sensitive**, longest key first.
 - They are applied to the text sent to the TTS engine only. The text on screen, the highlight, quotes and search all keep using the original words — timing is mapped back to the original offsets.
+### Generating entries from a book (`L` / `--gen-lexicon`)
+
+Press `L` in the reader, or run it headless:
+
+```bash
+readaloud --gen-lexicon "Reverend Insanity.epub"
+```
+
+The whole book is scanned for Chinese (pinyin) names and the entries are **merged into `lexicon.json`**: existing keys and values are never changed, the previous file is saved as `lexicon.json.bak`, and new entries sit under a `_generated from <book>` comment key.
+
+- Names are respelled **syllable by syllable** (`Zhao` → `Jow`, `Qing` → `Ching`), so one entry covers every name built from that syllable. A syllable needs 3+ mid-sentence appearances.
+- A syllable that is also a common English word (`Song`, `Pan`, `Sun`, `Long`) is never respelled on its own — only the multi-syllable phrases it appears in (`Song Zi`, `Sun Yao`, 5+ times) get entries, so the plain word keeps its normal pronunciation. A word counts as a name only if at least 97% of its mid-sentence uses are capitalised.
+- Capitalised words that are **not** pinyin (invented or Western names) are not guessed; the frequent ones go to `lexicon-review-<book>.txt` for hand-editing.
+- Korean romanization is not covered. The respelling table is the `_PY_*` block in `readaloud.py` if a syllable sounds wrong.
+- Chapters already in the preload cache keep their old pronunciation; `L` clears the cache when nothing is playing, otherwise change voice/engine afterwards.
+
 - The file is re-read whenever it changes (no restart needed). It affects chapters synthesised *after* the change; audio already in the preload cache is not re-spoken — switch voice/engine (which clears the cache) or wait for the 2-hour cache clean-up.
 
 ---
@@ -620,7 +638,7 @@ Stored at `~/.config/readaloud/config.json`. Edited automatically on every setti
 
 Environment variables: `READALOUD_PLAYER=mpv|ffplay|auto` (overrides `player`), `READALOUD_MPV_ARGS` (extra mpv flags, e.g. `--audio-device=pipewire/alsa_output...`), `READALOUD_MPRIS=0` (disable MPRIS), `READALOUD_EDGE_PATCH` (see Troubleshooting).
 
-Other files in `~/.config/readaloud/`: `lexicon.json` (pronunciations), `azure.json` / `azure_usage.json` (Azure), `models/` (Piper), `voices/` (F5), `cache/` (preloaded chapters), `debug.log`.
+Other files in `~/.config/readaloud/`: `lexicon.json` (pronunciations; `lexicon.json.bak` and `lexicon-review-<book>.txt` come from the generator), `azure.json` / `azure_usage.json` (Azure), `models/` (Piper), `voices/` (F5), `cache/` (preloaded chapters), `debug.log`.
 
 Azure credentials and quota live in `azure.json` (see [Azure TTS](#azure-tts-online-your-own-key)); the monthly character counter is `azure_usage.json`. Neither is part of `config.json`.
 
