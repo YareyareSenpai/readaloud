@@ -20,10 +20,14 @@ step()  { echo -e "\n${BOLD}>>> $1${RESET}"; }
 
 # pip_install <args...>
 # Runs pip install; on failure prints a warning but does NOT abort the script.
+# Returns non-zero on failure so `pip_install x && info "..."` only reports
+# success when the install really worked.
 pip_install() {
     if ! "$VENV_DIR/bin/pip" install "$@" 2>/dev/null; then
-        warn "pip install $* failed — continuing (engine will show unavailable)"
+        warn "pip install $* failed — continuing (feature will show unavailable)"
+        return 1
     fi
+    return 0
 }
 
 # ── Distro detection ──────────────────────────────────────────────────────────
@@ -32,7 +36,7 @@ if   command -v pacman &>/dev/null; then DISTRO="arch"
 elif command -v apt    &>/dev/null; then DISTRO="debian"
 elif command -v dnf    &>/dev/null; then DISTRO="fedora"
 else
-    warn "Unknown distribution — ensure ffmpeg, python3, and python3-venv are installed."
+    warn "Unknown distribution — ensure ffmpeg, python3, and python3-venv are installed (mpv recommended)."
     DISTRO="unknown"
 fi
 
@@ -53,6 +57,28 @@ case "$DISTRO" in
         warn "Skipping host package install — handle manually."
         ;;
 esac
+
+# ── mpv (preferred audio player — best effort) ───────────────────────────────
+# readaloud plays through mpv when it is installed (instant seek / pause /
+# speed, real audio clock for the highlight) and falls back to ffplay
+# otherwise, so a failure here is not fatal.
+step "Installing mpv (preferred audio player, optional)"
+if command -v mpv &>/dev/null; then
+    info "mpv already installed"
+else
+    MPV_OK=false
+    case "$DISTRO" in
+        arch)    sudo pacman -S --needed --noconfirm mpv && MPV_OK=true ;;
+        debian)  sudo apt-get install -y mpv             && MPV_OK=true ;;
+        fedora)  sudo dnf install -y mpv                 && MPV_OK=true ;;
+    esac || true
+    if [ "$MPV_OK" = true ] && command -v mpv &>/dev/null; then
+        info "mpv installed"
+    else
+        warn "mpv not installed — readaloud will use ffplay (position is an estimate, seeks are slower)"
+        warn "Install it later with your package manager (Fedora: needs RPM Fusion)"
+    fi
+fi
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 APP_DIR="$HOME/.local/share/readaloud"
@@ -88,6 +114,15 @@ pip_install striprtf     && info "striprtf installed (RTF)"
 pip_install markdown2    && info "markdown2 installed (Markdown)"
 # HTML parsing uses the built-in HTMLParser — no extra package needed
 info "HTML parser: built-in (no extra package)"
+
+# ── MPRIS (media keys, playerctl, Waybar — best effort) ──────────────────────
+step "Installing MPRIS support (optional)"
+if pip_install dbus-next; then
+    info "dbus-next installed — media keys / playerctl will see readaloud (needs a D-Bus session bus)"
+else
+    warn "MPRIS stays off without dbus-next; 'readaloud --ctl' still works"
+    warn "Try manually: $VENV_DIR/bin/pip install dbus-next"
+fi
 
 # ── Kokoro (offline, fast CPU TTS) ───────────────────────────────────────────
 step "Installing Kokoro Offline TTS"
@@ -210,6 +245,10 @@ echo "  Run: readaloud"
 echo "  Or:  readaloud book.epub"
 echo ""
 echo "  Engine status is shown at startup — unavailable engines are greyed out."
+echo "  Player: $(command -v mpv &>/dev/null && echo 'mpv (preferred)' || echo 'ffplay (install mpv for instant seek / speed)')"
+echo "  Press F1 in the app for every key; '?' shows the debug overlay."
+echo "  Remote control:  readaloud --ctl toggle   (see README for Hyprland binds)"
 echo "  Piper needs .onnx + .onnx.json model pairs in: $MODELS_DIR"
 echo "  F5-TTS needs ref.wav in: $VOICES_DIR"
 echo "  Azure TTS needs key + region in: $AZURE_CFG"
+echo "  Optional: ~/.config/readaloud/lexicon.json fixes name pronunciations (see README)"

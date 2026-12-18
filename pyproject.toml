@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "readaloud"
-version = "1.1.1"
-description = "Terminal ebook reader with multi-backend neural TTS (Edge, Azure, Kokoro, Piper, F5)"
+version = "1.2.0"
+description = "Terminal ebook reader with multi-backend neural TTS (Edge, Azure, Kokoro, Piper, F5), mpv playback, remote control and MPRIS"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -17,19 +17,21 @@ classifiers = [
 ]
 
 # Core — always required (Edge TTS and Azure TTS work with just these;
-# Azure needs only your own key + region, no extra package)
-# edge-tts>=7.3.1 carries the upstream fix for the Oct 2026 HTTP 403 outage.
+# Azure needs only your own key + region, no extra package).
+# System tools (not pip packages): ffmpeg + ffplay are required; mpv is the
+# preferred player (ffplay is the automatic fallback); playerctl is optional.
 dependencies = [
     "ebooklib>=0.18",
-    "edge-tts>=7.3.1",
+    "edge-tts>=7.2.8",
     "soundfile>=0.12.0",
 ]
 
-# Optional engine extras — install what you need:
+# Optional extras — install what you need:
 #   pipx install "readaloud[kokoro]"
 #   pipx install "readaloud[piper]"
 #   pipx install "readaloud[f5]"
 #   pipx install "readaloud[formats]"
+#   pipx install "readaloud[mpris]"
 #   pipx install "readaloud[all]"
 [project.optional-dependencies]
 # native kokoro caps at Python <3.13; pykokoro is the 3.13+ ONNX wrapper.
@@ -51,6 +53,10 @@ formats = [
     "striprtf>=0.0.26",
     "markdown2>=2.4.0",
 ]
+# MPRIS: media keys, playerctl, Waybar / lock-screen widgets (needs a D-Bus session bus)
+mpris = [
+    "dbus-next>=0.2.3",
+]
 all = [
     "kokoro>=0.9.4; python_version < '3.13'",
     "pykokoro; python_version >= '3.13'",
@@ -61,6 +67,7 @@ all = [
     "python-docx>=1.0.0",
     "striprtf>=0.0.26",
     "markdown2>=2.4.0",
+    "dbus-next>=0.2.3",
 ]
 
 [project.scripts]

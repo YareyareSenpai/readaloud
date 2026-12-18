@@ -2,7 +2,7 @@
 """
 readaloud — EPUB/TXT reader with multi-backend neural TTS
 Backends: edge-tts, azure (online), kokoro, piper, f5-tts (offline)
-Deps: ebooklib + edge-tts (pip, in the venv), ffplay (ffmpeg); Azure needs only a key
+Deps: ebooklib + edge-tts (pip, in the venv), ffmpeg/ffplay; mpv optional (preferred player); Azure needs only a key
 Usage: readaloud [file]   or just `readaloud` for file picker
        readaloud --debug  to start with debug overlay on
 
@@ -13,11 +13,13 @@ Reading Scenarios (auto-selected by panel visibility):
 """
 
 import os, sys, re, json, shutil, subprocess, tempfile, threading, time, signal
-import curses, logging, importlib.util, urllib.request, urllib.error
+import curses, logging, importlib.util, urllib.request, urllib.error, urllib.parse
+import bisect, queue, socket, posixpath
+from itertools import accumulate
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from html.parser import HTMLParser
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape as _xml_escape
 
 # ─── Logging (debug file, never pollutes curses) ──────────────────────────────
@@ -176,7 +178,7 @@ def _apply_edge_patch() -> bool:
 class EdgeTTSBackend(_CooldownMixin, BaseTTSBackend):
     """Microsoft Edge neural TTS — uses edge_tts Python API for WordBoundary timing.
     Falls back to CLI subprocess if the import is unavailable.
-    generate_chunk_with_timing() returns (success, [(audio_secs, char_offset), ...]).
+    generate_chunk_with_timing() returns (success, [(audio_secs, char_offset, word_len), ...]).
 
     Failure handling:
       * last_error holds a short human-readable reason (never the raw URL).
@@ -235,7 +237,7 @@ class EdgeTTSBackend(_CooldownMixin, BaseTTSBackend):
     def generate_chunk_with_timing(self, text: str, voice: str, speed: float,
                                     output_path: str) -> tuple:
         """Returns (success, timing_map).
-        timing_map is [(audio_time_secs, char_offset_in_text), ...] sorted by time.
+        timing_map is [(audio_time_secs, char_offset_in_text, word_len), ...] sorted by time.
 
         The edge_tts Python library WordBoundary chunk has keys:
             type, offset (100ns ticks), duration (100ns), text (word string)
@@ -283,11 +285,11 @@ class EdgeTTSBackend(_CooldownMixin, BaseTTSBackend):
                             # Case-insensitive fallback
                             idx = text.lower().find(word.lower(), search_pos)
                         if idx != -1:
-                            timing_map.append((audio_secs, idx))
+                            timing_map.append((audio_secs, idx, len(word)))
                             search_pos = idx + len(word)
                         else:
                             # Word not found (punctuation artefact) — use last pos
-                            timing_map.append((audio_secs, search_pos))
+                            timing_map.append((audio_secs, search_pos, 0))
             with open(output_path, "wb") as f:
                 f.write(audio_bytes)
 
@@ -952,10 +954,47 @@ def _html_to_text(html_bytes):
         pass
     return p.get_text()
 
+def _epub_toc_titles(book) -> Dict[str, str]:
+    """{normalised spine-file name: title} from the EPUB's real table of contents.
+    A leaf entry (a real chapter link) always wins over a section heading that
+    points at the same file ("Part I" must not hide "Chapter 1: The Boar")."""
+    leaf: Dict[str, str] = {}
+    sect: Dict[str, str] = {}
+
+    def add(node, bucket):
+        href  = getattr(node, "href", "") or ""
+        title = " ".join(str(getattr(node, "title", "") or "").split())
+        if not href or not title:
+            return
+        key = posixpath.normpath(urllib.parse.unquote(href.split("#", 1)[0]))
+        bucket.setdefault(key, title)
+
+    def walk(items):
+        for it in items:
+            if isinstance(it, (list, tuple)):
+                if it:
+                    add(it[0], sect)
+                if len(it) > 1 and isinstance(it[1], (list, tuple)):
+                    walk(it[1])
+            else:
+                add(it, leaf)
+
+    try:
+        walk(book.toc)
+    except Exception as e:
+        log.warning("EPUB TOC unreadable: %s", e)
+    return {**sect, **leaf}
+
+
 def parse_epub(path):
     from ebooklib import epub, ITEM_DOCUMENT
     book  = epub.read_epub(path, options={"ignore_ncx": False})
     spine = [item_id for item_id, _ in book.spine]
+    toc   = _epub_toc_titles(book)
+    by_base: Dict[str, Optional[str]] = {}
+    for k, v in toc.items():                    # basename fallback (nav in another dir)
+        bn = posixpath.basename(k)
+        by_base[bn] = v if bn not in by_base else None
     out   = []
     for iid in spine:
         item = book.get_item_with_id(iid)
@@ -964,12 +1003,15 @@ def parse_epub(path):
         text = _html_to_text(item.get_content())
         if len(text.strip()) < 80:
             continue
-        title = item.get_name().replace("/", " › ")
-        m = re.search(r'^\s*(.{3,80})', text)
-        if m:
-            fl = m.group(1).strip()
-            if len(fl) < 80:
-                title = fl
+        name  = posixpath.normpath(item.get_name())
+        title = toc.get(name) or by_base.get(posixpath.basename(name))
+        if not title:
+            title = item.get_name().replace("/", " › ")
+            m = re.search(r'^\s*(.{3,80})', text)
+            if m:
+                fl = m.group(1).strip()
+                if len(fl) < 80:
+                    title = fl
         out.append((title, text))
     return out
 
@@ -1168,6 +1210,7 @@ THEMES = {
             "rpanel":  (curses.COLOR_WHITE,    -1),
             "offline": (curses.COLOR_GREEN,   -1),
             "online":  (curses.COLOR_CYAN,    -1),
+            "sent":    (curses.COLOR_YELLOW,  -1),
         },
     },
     "dark": {
@@ -1182,7 +1225,7 @@ THEMES = {
             "normal":(16,17),"accent":(18,17),"sel":(17,18),
             "playing":(19,17),"ok":(20,17),"err":(21,17),"dim":(22,17),
             "hdr":(16,23),"ftr":(17,16),"hl":(17,24),"bm":(17,20),
-            "btn":(17,18),"rpanel":(16,17),"offline":(20,17),"online":(18,17),
+            "btn":(17,18),"rpanel":(16,17),"offline":(20,17),"online":(18,17),"sent":(19,17),
         },
     },
     "gruvbox": {
@@ -1197,7 +1240,7 @@ THEMES = {
             "normal":(16,17),"accent":(19,17),"sel":(17,19),
             "playing":(19,17),"ok":(20,17),"err":(21,17),"dim":(22,17),
             "hdr":(16,23),"ftr":(17,16),"hl":(17,24),"bm":(17,20),
-            "btn":(17,19),"rpanel":(16,17),"offline":(20,17),"online":(19,17),
+            "btn":(17,19),"rpanel":(16,17),"offline":(20,17),"online":(19,17),"sent":(19,17),
         },
     },
     "nord": {
@@ -1212,7 +1255,7 @@ THEMES = {
             "normal":(16,17),"accent":(18,17),"sel":(17,18),
             "playing":(19,17),"ok":(20,17),"err":(21,17),"dim":(22,17),
             "hdr":(16,23),"ftr":(17,16),"hl":(17,24),"bm":(17,20),
-            "btn":(17,18),"rpanel":(16,17),"offline":(20,17),"online":(18,17),
+            "btn":(17,18),"rpanel":(16,17),"offline":(20,17),"online":(18,17),"sent":(19,17),
         },
     },
     "solarized": {
@@ -1227,7 +1270,7 @@ THEMES = {
             "normal":(16,17),"accent":(18,17),"sel":(17,18),
             "playing":(19,17),"ok":(20,17),"err":(21,17),"dim":(22,17),
             "hdr":(16,23),"ftr":(17,16),"hl":(17,24),"bm":(17,20),
-            "btn":(17,18),"rpanel":(16,17),"offline":(20,17),"online":(18,17),
+            "btn":(17,18),"rpanel":(16,17),"offline":(20,17),"online":(18,17),"sent":(19,17),
         },
     },
 }
@@ -1235,7 +1278,7 @@ THEMES = {
 PAIR_IDX = {
     "normal":1,"accent":2,"sel":3,"playing":4,"ok":5,
     "err":6,"dim":7,"hdr":8,"ftr":9,"hl":10,"bm":11,"btn":12,"rpanel":13,
-    "offline":14,"online":15,
+    "offline":14,"online":15,"sent":16,
 }
 
 BOX = {"tl":"╭","tr":"╮","bl":"╰","br":"╯","h":"─","v":"│","ml":"├","mr":"┤"}
@@ -1265,10 +1308,14 @@ DEFAULT_KEYBINDS: Dict[str, str] = {
     "next_chapter":  "n",
     "prev_chapter":  "p",
     "cycle_speed":   "s",
+    "skip_fwd":      "]",
+    "skip_back":     "[",
+    "sleep_timer":   "T",
     # Navigation
     "toggle_nav":    "\\",
     "goto_chapter":  "g",
     "search":        "f",
+    "text_search":   "/",
     "cycle_focus":   "tab",
     # Display
     "cycle_align":   "a",
@@ -1283,7 +1330,9 @@ DEFAULT_KEYBINDS: Dict[str, str] = {
     # Content
     "save_quote":    "c",
     "add_bookmark":  "b",
+    "export":        "E",
     # Meta
+    "help":          "f1",
     "toggle_debug":  "?",
     "quit":          "esc",
 }
@@ -1311,6 +1360,8 @@ def _key_code(s: str) -> List[int]:
         "home":      [_c.KEY_HOME],
         "end":       [_c.KEY_END],
     }
+    for _i in range(1, 13):
+        SPECIAL[f"f{_i}"] = [_c.KEY_F0 + _i]
     raw = s.strip()
     canonical = raw.lower() if len(raw) > 1 else raw
     if canonical in SPECIAL:
@@ -1318,6 +1369,73 @@ def _key_code(s: str) -> List[int]:
     if len(raw) == 1:
         return [ord(raw)]
     return []
+
+
+_KEY_LABELS = {"space": "Space", "esc": "Esc", "enter": "Enter", "tab": "Tab",
+               "backspace": "Bksp", "up": "↑", "down": "↓", "left": "←", "right": "→",
+               "pgup": "PgUp", "pgdn": "PgDn", "delete": "Del", "home": "Home", "end": "End"}
+
+
+def _key_label(binding: str) -> str:
+    """Human label for a keybind string ("space" → "Space", "f1" → "F1")."""
+    raw = binding.strip()
+    low = raw.lower()
+    if low in _KEY_LABELS:
+        return _KEY_LABELS[low]
+    if re.fullmatch(r"f\d{1,2}", low):
+        return low.upper()
+    return raw
+
+
+# Full key reference for the help overlay.  (action, label) rows read their key
+# from the live keybinds; (None, keys, label) rows are fixed keys.
+HELP_SECTIONS = [
+    ("PLAYBACK", [
+        ("play_pause",   "Play / pause (continues where you left off)"),
+        ("play_chapter", "Play the selected chapter from the start"),
+        ("next_chapter", "Next chapter"),
+        ("prev_chapter", "Previous chapter"),
+        ("skip_fwd",     "Skip forward one sentence"),
+        ("skip_back",    "Skip back (restart sentence, then previous)"),
+        ("cycle_speed",  "Cycle speed 0.75× → 2.0×"),
+        ("sleep_timer",  "Sleep timer: 15 / 30 / 45 / 60 min / end of chapter"),
+    ]),
+    ("NAVIGATION", [
+        ("toggle_nav",   "Show / hide the chapter list"),
+        ("cycle_focus",  "Cycle focus: chapters → text → panel"),
+        ("goto_chapter", "Go to chapter by list number"),
+        ("search",       "Search chapter titles"),
+        ("text_search",  "Search the text of the whole book"),
+        (None, "↑ ↓  PgUp PgDn", "Move in the chapter list / scroll the text"),
+    ]),
+    ("PANELS", [
+        ("panel_voices", "Engines & voices"),
+        ("panel_bmarks", "Bookmarks"),
+        ("panel_quotes", "Quotes"),
+        ("close_panel",  "Close the open panel"),
+        (None, "Enter",  "Pick engine / voice / bookmark"),
+        (None, "d",      "Delete bookmark / quote (panel focused)"),
+        (None, "e",      "Export quotes to Markdown (quotes panel)"),
+    ]),
+    ("DISPLAY", [
+        ("cycle_align",  "Text alignment"),
+        ("cycle_theme",  "Theme"),
+        ("toggle_hl",    "Toggle the spoken-text highlight"),
+        ("toggle_auto",  "Auto-scroll: off / creep / page"),
+        (None, "Ctrl+scroll", "Zoom text"),
+    ]),
+    ("CONTENT", [
+        ("add_bookmark", "Bookmark the current chapter"),
+        ("save_quote",   "Save the current sentence as a quote"),
+        ("export",       "Export the chapter as an mp3"),
+    ]),
+    ("OTHER", [
+        ("help",         "This key reference"),
+        ("toggle_debug", "Debug overlay"),
+        ("quit",         "Quit (asks first)"),
+        (None, "Mouse",  "Click the Book / Chapter bar to jump; wheel scrolls"),
+    ]),
+]
 
 
 def _default_config() -> dict:
@@ -1332,6 +1450,9 @@ def _default_config() -> dict:
         "quotes": {},
         "engine": "edge-tts",
         "keybinds": {},
+        "resume": {},
+        "player": "auto",
+        "export_dir": "",
     }
 
 def load_config():
@@ -1417,52 +1538,118 @@ def current_voice_id(cfg: dict) -> str:
 
 
 # ─── Text helpers ─────────────────────────────────────────────────────────────
+#
+# ONE coordinate system: everything downstream — TTS chunks, the highlight,
+# sentence skipping, quotes, resume — works on (start, end) spans of the
+# ORIGINAL chapter text.  Nothing is re-joined or whitespace-normalised, so a
+# character offset means the same thing in the synthesiser, the timing tables
+# and the screen.
 
-def split_text(text, max_chars=4500):
-    sentences = re.split(r'(?<=[.!?])\s+', text)
-    chunks, buf, length = [], [], 0
-    for s in sentences:
-        if length + len(s) > max_chars and buf:
-            chunks.append(" ".join(buf))
-            buf, length = [], 0
-        buf.append(s)
-        length += len(s) + 1
-    if buf:
-        chunks.append(" ".join(buf))
-    return [c for c in chunks if c.strip()]
+# A boundary is whitespace after . ! ? … (optionally followed by a closing
+# quote or bracket), or any line break.
+_SENT_SPLIT_RE = re.compile(
+    r"(?:(?<=[.!?…])|(?<=[.!?…][\"'”’)\]]))[ \t]+|\n+")
 
-def wrap_text(text, width, align):
-    lines = []
-    for para in text.split("\n"):
-        para = para.strip()
+
+_ABBREVIATIONS = frozenset(("mr", "mrs", "ms", "dr", "st", "prof", "sr", "jr", "vs", "mt", "no"))
+
+
+def sentence_spans(text: str) -> List[Tuple[int, int]]:
+    """(start, end) of every sentence in `text`, as offsets into `text`."""
+    raw: List[Tuple[int, int]] = []
+    start = 0
+    for m in _SENT_SPLIT_RE.finditer(text):
+        if m.start() <= start:
+            start = max(start, m.end())
+            continue
+        if "\n" not in m.group(0) and text[m.start() - 1] == ".":
+            # "Mr. Smith" / "Dr. Who" is not a sentence end
+            prev = text[start:m.start()].rsplit(None, 1)[-1].rstrip(".").lower()
+            if prev in _ABBREVIATIONS:
+                continue
+        raw.append((start, m.start()))
+        start = m.end()
+    if start < len(text):
+        raw.append((start, len(text)))
+    out: List[Tuple[int, int]] = []
+    for s, e in raw:
+        seg  = text[s:e]
+        lead = len(seg) - len(seg.lstrip())
+        body = seg.strip()
+        if body:
+            out.append((s + lead, s + lead + len(body)))
+    return out
+
+
+def plan_chunks(spans: List[Tuple[int, int]],
+                max_chars: int = 4500) -> List[Tuple[int, int, int, int]]:
+    """Group consecutive sentences into synthesis chunks of <= max_chars.
+    Returns (start_char, end_char, first_sentence, last_sentence) tuples; the
+    chunk text is simply text[start_char:end_char] (a slice of the original)."""
+    chunks: List[Tuple[int, int, int, int]] = []
+    n, i = len(spans), 0
+    while i < n:
+        j, start = i, spans[i][0]
+        while j + 1 < n and spans[j + 1][1] - start <= max_chars:
+            j += 1
+        chunks.append((start, spans[j][1], i, j))
+        i = j + 1
+    return chunks
+
+
+def wrap_text_map(text: str, width: int, align: str):
+    """Word-wrap `text` to `width` columns.
+    Returns (lines, meta).  lines[i] is the display string (alignment padding
+    included).  meta[i] = (src_start, lead, clen): the line's content is
+    text[src_start:src_start+clen] and begins `lead` columns into lines[i];
+    blank lines are (-1, 0, 0).  This is what lets the highlight paint an exact
+    sentence or word span instead of a whole line."""
+    lines: List[str] = []
+    meta:  List[tuple] = []
+
+    def emit(content: str, src: int):
+        if align == "right":
+            disp = content.rjust(width)
+        elif align == "center":
+            disp = content.center(width)
+        else:
+            disp = content
+        lead = len(disp) - len(disp.lstrip(" "))
+        lines.append(disp)
+        meta.append((src, lead, len(content)))
+
+    pos = 0
+    for raw_para in text.split("\n"):
+        lead_ws = len(raw_para) - len(raw_para.lstrip())
+        para    = raw_para.strip()
+        base    = pos + lead_ws
+        pos    += len(raw_para) + 1
         if not para:
-            lines.append(""); continue
-        while len(para) > width:
-            cut = para.rfind(" ", 0, width)
-            if cut == -1: cut = width
-            lines.append(para[:cut])
-            para = para[cut:].lstrip()
-        lines.append(para)
-    if align == "right":
-        return [l.rjust(width) if l else "" for l in lines]
-    if align == "center":
-        return [l.center(width) if l else "" for l in lines]
-    return lines
+            lines.append(""); meta.append((-1, 0, 0)); continue
+        cur = 0
+        while len(para) - cur > width:
+            seg = para[cur:]
+            cut = seg.rfind(" ", 0, width)
+            if cut == -1:
+                cut = width
+            emit(seg[:cut], base + cur)
+            rest = seg[cut:]
+            cur += cut + (len(rest) - len(rest.lstrip()))
+        emit(para[cur:], base + cur)
+    return lines, meta
 
 
 def _audio_duration(path: str) -> float:
     """Return duration in seconds of an audio file.
     Tries soundfile first (core dep, handles WAV perfectly), then ffprobe for MP3.
-    Returns 0.0 on any error — caller falls back to WPM estimate.
+    Returns 0.0 on any error — caller falls back to an estimate.
     """
-    # soundfile handles WAV natively and is a guaranteed core dependency
     try:
         import soundfile as sf
         info = sf.info(path)
         return info.duration
     except Exception:
         pass
-    # ffprobe fallback for MP3 (ships with ffmpeg, same package as ffplay)
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -1476,69 +1663,281 @@ def _audio_duration(path: str) -> float:
     return 0.0
 
 
-def _build_timing_map(chunks: List[str], audio_files: List[str],
-                      speed: float) -> List[tuple]:
-    """Build a fine-grained (playback_time_secs, char_offset) timeline.
+# ─── Pronunciation lexicon ────────────────────────────────────────────────────
+# ~/.config/readaloud/lexicon.json  →  {"Fang Yuan": "Fong Yoo-en", ...}
+# Whole-word, case-sensitive replacements applied to the text SENT to the TTS
+# engine only; the screen text is untouched, and timing offsets are mapped back
+# to the original text so the highlight stays exact.
 
-    For each chunk we measure the actual audio duration (soundfile → ffprobe →
-    WPM fallback), then distribute that duration across the sentences inside the
-    chunk proportionally by word count.  This gives sentence-level granularity
-    even when no word-boundary events are available (offline engines / CLI path).
-
-    atempo compresses playback by 1/speed, so raw_dur is divided by speed.
-    Returns list sorted by time, guaranteed to start with (0.0, 0).
-    """
-    timeline: List[tuple] = [(0.0, 0)]
-    cumulative_time  = 0.0
-    cumulative_chars = 0
-
-    for chunk, afile in zip(chunks, audio_files):
-        raw_dur = _audio_duration(afile)
-        if raw_dur <= 0:
-            words   = len(chunk.split())
-            raw_dur = (words / 140.0) * 60.0
-        playback_dur = raw_dur / speed
-
-        # Split chunk into sentences and distribute duration by word-count weight
-        sentences = re.split(r'(?<=[.!?])\s+', chunk)
-        total_words = max(1, sum(len(s.split()) for s in sentences))
-        pos = cumulative_chars
-        t   = cumulative_time
-        for sent in sentences:
-            w      = len(sent.split())
-            frac   = w / total_words
-            t     += playback_dur * frac
-            pos   += len(sent) + 1
-            timeline.append((t, pos))
-
-        cumulative_time  += playback_dur
-        cumulative_chars += len(chunk) + 1
-
-    return timeline
+LEXICON_PATH = CONFIG_DIR / "lexicon.json"
+_lex      = {"loaded": False, "mtime": None, "rx": None, "map": {}}
+_lex_lock = threading.Lock()
 
 
-def _lookup_timing(timing_map: List[tuple], elapsed: float) -> int:
-    """Binary-search timing_map for the char offset at `elapsed` seconds.
-    timing_map must be sorted by time (first element of each tuple).
-    """
-    if not timing_map:
-        return 0
-    lo, hi = 0, len(timing_map) - 1
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if timing_map[mid][0] <= elapsed:
-            lo = mid
+def _lexicon():
+    try:
+        mt = LEXICON_PATH.stat().st_mtime
+    except OSError:
+        mt = None
+    with _lex_lock:
+        if _lex["loaded"] and _lex["mtime"] == mt:
+            return _lex["rx"], _lex["map"]
+        mapping: Dict[str, str] = {}
+        if mt is not None:
+            try:
+                data = json.loads(LEXICON_PATH.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    mapping = {str(k): str(v) for k, v in data.items()
+                               if str(k).strip() and not str(k).startswith("_")}
+            except Exception as e:
+                log.warning("lexicon.json unreadable: %s", e)
+        rx = None
+        if mapping:
+            keys = sorted(mapping, key=len, reverse=True)
+            rx = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(k) for k in keys) + r")(?!\w)")
+        _lex.update(loaded=True, mtime=mt, rx=rx, map=mapping)
+        return rx, mapping
+
+
+def apply_lexicon(text: str):
+    """Return (spoken_text, remap).  remap(p) maps an offset in spoken_text back
+    to the matching offset in `text`."""
+    rx, mapping = _lexicon()
+    if rx is None:
+        return text, (lambda p: p)
+    out, segs = [], []      # segs: (new_start, new_end, old_start, old_end)
+    last = new_len = 0
+    for m in rx.finditer(text):
+        out.append(text[last:m.start()]); new_len += m.start() - last
+        rep = mapping[m.group(0)]
+        segs.append((new_len, new_len + len(rep), m.start(), m.end()))
+        out.append(rep); new_len += len(rep); last = m.end()
+    if not segs:
+        return text, (lambda p: p)
+    out.append(text[last:])
+    starts, cum, acc = [], [], 0
+    for ns, ne, os_, oe in segs:
+        acc += (oe - os_) - (ne - ns)
+        starts.append(ns); cum.append(acc)
+
+    def remap(p: int) -> int:
+        k = bisect.bisect_right(starts, p) - 1
+        if k < 0:
+            return p
+        ns, ne, os_, oe = segs[k]
+        return os_ if p < ne else p + cum[k]
+
+    return "".join(out), remap
+
+
+# ─── Chapter synthesis (shared by live playback, preloading and export) ───────
+
+class SynthError(Exception):
+    """A chapter could not be synthesised; str(e) is a short human reason."""
+
+
+def _merge_audio(files: List[str], out_path: str, ext: str):
+    """Concatenate chunk files into ONE file (stream copy; re-encode if the
+    chunks disagree).  One file is what makes seeking reliable — ffplay cannot
+    seek a concat playlist.  Returns (ok, error_text)."""
+    if len(files) == 1:
+        try:
+            shutil.move(files[0], out_path)
+            return True, ""
+        except OSError as e:
+            return False, str(e)
+    lst = out_path + ".list.txt"
+    with open(lst, "w", encoding="utf-8") as f:
+        for p in files:
+            f.write("file '%s'\n" % p.replace("'", "'\\''"))
+    reencode = ["-c:a", "pcm_s16le"] if ext == ".wav" else ["-c:a", "libmp3lame", "-q:a", "4"]
+    err = "ffmpeg failed"
+    for codec in (["-c", "copy"], reencode):
+        try:
+            r = subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0",
+                 "-i", lst] + codec + [out_path],
+                capture_output=True, text=True, timeout=300)
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            continue
+        if r.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            try: os.remove(lst)
+            except OSError: pass
+            return True, ""
+        tail = [l for l in r.stderr.strip().splitlines() if l.strip()]
+        err = tail[-1] if tail else err
+    return False, err
+
+
+def _silences(path: str) -> List[tuple]:
+    """[(start, end), ...] of pauses in an audio file (ffmpeg silencedetect)."""
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", path,
+             "-af", "silencedetect=noise=-32dB:d=0.22", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=60)
+    except Exception:
+        return []
+    out = []
+    for line in r.stderr.splitlines():
+        m = re.search(r"silence_end: ([\d.]+) \| silence_duration: ([\d.]+)", line)
+        if m:
+            end, d = float(m.group(1)), float(m.group(2))
+            out.append((end - d, end))
+    return out
+
+
+def _prop_times(weights: List[float], t0: float, dur: float, sils: List[tuple]) -> List[float]:
+    """Sentence start times inside one chunk when the engine gives no word
+    events: spread `dur` by weight, then snap each boundary to the nearest real
+    pause (<= 0.8 s away) so the estimate lands on the actual gap."""
+    total = sum(weights) or 1.0
+    rel, acc = [], 0.0
+    for w in weights:
+        rel.append(acc / total * dur); acc += w
+    if sils and len(rel) > 1:
+        ends = [e for _, e in sils if e < dur - 0.15]
+        prev = 0.0
+        for k in range(1, len(rel)):
+            cand = [(abs(e - rel[k]), e) for e in ends
+                    if abs(e - rel[k]) <= 0.8 and e > prev + 0.25]
+            rel[k] = min(cand)[1] if cand else max(rel[k], prev + 0.05)
+            prev = rel[k]
+    return [t0 + t for t in rel]
+
+
+class Timeline:
+    """Sentence / word timing of one synthesised chapter.  All times are RAW
+    seconds of the 1.0x audio; divide by the playback speed for wall-clock."""
+
+    def __init__(self, spans: List[Tuple[int, int]], meta: dict):
+        self.spans  = spans
+        self.starts = [s for s, _ in spans]
+        self.dur    = float(meta.get("dur") or 0.0)
+        sent = list(meta.get("sent") or [])
+        if len(sent) != len(spans):      # stale / foreign data: spread by position
+            total = max(1, spans[-1][1] if spans else 1)
+            sent = [self.dur * s / total for s in self.starts]
+        self.sent   = sent
+        self.words  = [tuple(w) for w in (meta.get("words") or [])]
+        self.wtimes = [w[0] for w in self.words]
+
+    def sentence_at(self, raw: float) -> int:
+        return max(0, bisect.bisect_right(self.sent, raw) - 1)
+
+    def word_at(self, raw: float) -> Optional[Tuple[int, int]]:
+        if not self.words:
+            return None
+        k = bisect.bisect_right(self.wtimes, raw) - 1
+        if k < 0:
+            return None
+        return (self.words[k][1], self.words[k][2])
+
+    def time_for_char(self, pos: int) -> float:
+        if not self.sent:
+            return 0.0
+        return self.sent[max(0, bisect.bisect_right(self.starts, pos) - 1)]
+
+    def skip_target(self, raw: float, delta: int) -> Optional[float]:
+        """Raw time to seek to for a skip of `delta` sentences, or None."""
+        n = len(self.sent)
+        if n == 0:
+            return None
+        cur = self.sentence_at(raw)
+        if delta > 0:
+            tgt = cur + delta
+            return self.sent[tgt] if tgt < n else None
+        back = -delta
+        if raw - self.sent[cur] > 1.5:    # well into a sentence: first go to its start
+            back -= 1
+        return self.sent[max(0, cur - back)]
+
+
+def synthesize_chapter(text: str, engine: str, voice: str, workdir: str,
+                       cancel: threading.Event, progress=None):
+    """Synthesise a whole chapter into ONE audio file inside `workdir`.
+    Returns (audio_path, meta) — meta holds the sentence/word timing tables —
+    or None when `cancel` was set.  Raises SynthError on failure."""
+    mgr     = get_manager()
+    backend = mgr._backends.get(engine)
+    spans   = sentence_spans(text)
+    if not spans:
+        raise SynthError("chapter has no readable text")
+    chunks  = plan_chunks(spans)
+    ext     = mgr.output_ext(engine)
+    is_edge = (engine == "edge-tts")
+    files: List[str] = []
+    sent  = [0.0] * len(spans)
+    words: List[list] = []
+    t_off = 0.0
+
+    for ci, (cs, ce, i0, i1) in enumerate(chunks):
+        if cancel.is_set():
+            return None
+        if progress:
+            progress(ci, len(chunks))
+        out = os.path.join(workdir, f"chunk_{ci:04d}{ext}")
+        # same length as the source slice, so offsets stay valid
+        raw = text[cs:ce].replace("\n", " ").replace("\r", " ")
+        spoken, remap = apply_lexicon(raw)
+        events: List[tuple] = []
+        if is_edge:
+            ok, events = backend.generate_chunk_with_timing(spoken, voice, 1.0, out)
         else:
-            hi = mid - 1
-    return timing_map[lo][1]
+            ok = mgr.synthesize(engine, spoken, voice, 1.0, out)
+        if cancel.is_set():
+            return None
+        if not ok or not os.path.exists(out):
+            raise SynthError(getattr(backend, "last_error", "")
+                             or f"synthesis failed on chunk {ci + 1}/{len(chunks)}")
+        dur = _audio_duration(out)
+        if dur <= 0:
+            dur = (events[-1][0] + 0.4) if events else max(0.5, len(raw.split()) / 2.3)
+
+        if events:
+            # Edge: real word-boundary events → exact word AND sentence times
+            cstarts = [cs + remap(i) for (_, i, _) in events]
+            for (t, i, wl) in events:
+                a = cs + remap(i)
+                b = cs + remap(i + max(wl, 1))
+                words.append([round(t_off + t, 3), a, max(b, a + 1)])
+            for si in range(i0, i1 + 1):
+                if si == i0:
+                    t = t_off
+                else:
+                    k = bisect.bisect_left(cstarts, spans[si][0])
+                    t = t_off + (max(0.0, events[k][0] - 0.03) if k < len(events) else dur)
+                sent[si] = round(max(t, sent[si - 1] if si else 0.0), 3)
+        else:
+            weights = [len(text[s:e].split()) + 1.5 for (s, e) in spans[i0:i1 + 1]]
+            for k, t in enumerate(_prop_times(weights, t_off, dur, _silences(out))):
+                si = i0 + k
+                sent[si] = round(max(t, sent[si - 1] if si else 0.0), 3)
+        files.append(out)
+        t_off += dur
+
+    merged = os.path.join(workdir, "chapter" + ext)
+    ok, err = _merge_audio(files, merged, ext)
+    if not ok:
+        raise SynthError(f"could not merge audio: {err}")
+    for f in files:
+        try: os.remove(f)
+        except OSError: pass
+    total = _audio_duration(merged) or t_off
+    meta = {"v": 2, "dur": round(total, 3), "sent": sent, "words": words,
+            "chars": len(text), "file": os.path.basename(merged)}
+    log.debug("synthesized %d chars → %d sentences, %d chunks, %.1fs (%d word events)",
+              len(text), len(spans), len(chunks), total, len(words))
+    return merged, meta
 
 
-# ─── Player ───────────────────────────────────────────────────────────────────
+# ─── Audio backends: mpv (preferred) and ffplay (fallback) ────────────────────
 
 def _kill_proc(proc):
-    """Terminate an ffplay process, even one frozen by SIGSTOP (a stopped
+    """Terminate an audio process, even one frozen by SIGSTOP (a stopped
     process never acts on SIGTERM until it is continued, so pausing and then
-    quitting / changing chapter used to leave orphaned ffplay processes)."""
+    quitting / changing chapter used to leave orphaned processes)."""
     if proc is None:
         return
     try:
@@ -1554,6 +1953,202 @@ def _kill_proc(proc):
         pass
 
 
+PLAYER_PREF = "auto"          # "auto" | "mpv" | "ffplay"   (config "player")
+
+
+def set_player_pref(value):
+    global PLAYER_PREF
+    PLAYER_PREF = str(value or "auto").strip().lower()
+
+
+def _want_mpv() -> bool:
+    pref = os.environ.get("READALOUD_PLAYER", PLAYER_PREF).strip().lower()
+    return pref != "ffplay" and bool(shutil.which("mpv"))
+
+
+def _atempo_chain(speed: float) -> str:
+    tempo, chain = speed, []
+    while tempo > 2.0:
+        chain.append("atempo=2.0"); tempo /= 2.0
+    chain.append(f"atempo={tempo:.3f}")
+    return ",".join(chain)
+
+
+class _FfplayAudio:
+    """ffplay playing ONE file.  Fallback backend: ffplay has no control
+    channel, so seek / speed respawn the process at the new position (cheap
+    now that the chapter is a single seekable file) and the position is a
+    wall-clock estimate.  Pause is SIGSTOP / SIGCONT."""
+    name = "ffplay"
+
+    def __init__(self, path: str, start_raw: float, speed: float, paused: bool = False):
+        self.speed   = speed
+        self._base   = start_raw
+        self._t0     = time.time()
+        self._paused = False
+        self._frozen = start_raw
+        self._proc = subprocess.Popen(
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
+             "-ss", f"{start_raw:.3f}", "-i", path, "-af", _atempo_chain(speed)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        if paused:
+            self.set_pause(True)
+
+    def alive(self) -> bool:
+        return self._proc.poll() is None
+
+    def position(self) -> Optional[float]:
+        if self._paused:
+            return self._frozen
+        return self._base + (time.time() - self._t0) * self.speed
+
+    def set_pause(self, paused: bool):
+        if paused == self._paused:
+            return
+        try:
+            if paused:
+                self._frozen = self.position()
+                self._proc.send_signal(signal.SIGSTOP)
+            else:
+                self._base, self._t0 = self._frozen, time.time()
+                self._proc.send_signal(signal.SIGCONT)
+        except Exception:
+            pass
+        self._paused = paused
+
+    def seek(self, raw: float) -> bool:      # no in-place seek → caller respawns
+        return False
+
+    def set_speed(self, speed: float) -> bool:
+        return False
+
+    def stop(self):
+        _kill_proc(self._proc)
+
+
+class _MpvAudio:
+    """mpv driven over its JSON IPC socket: seek, pause and speed are commands
+    (no restart, no gap, no SIGSTOP), speed is pitch-corrected, and `time-pos`
+    is the REAL audio clock — the highlight follows the audio, not a guess."""
+    name = "mpv"
+
+    def __init__(self, path: str, start_raw: float, speed: float, paused: bool = False):
+        self._lock = threading.Lock()
+        self._rid  = 0
+        self._buf  = b""
+        self._sock_path = os.path.join(
+            tempfile.gettempdir(), f"readaloud-mpv-{os.getpid()}-{id(self) & 0xffffff:x}.sock")
+        args = ["mpv", "--no-config", "--no-video", "--no-terminal", "--really-quiet",
+                "--force-window=no", "--audio-display=no", "--idle=no",
+                "--keep-open=no", "--gapless-audio=no", "--audio-pitch-correction=yes",
+                "--no-input-default-bindings",
+                f"--input-ipc-server={self._sock_path}",
+                f"--start={start_raw:.3f}", f"--speed={speed:.3f}",
+                "--pause=yes" if paused else "--pause=no"]
+        args += os.environ.get("READALOUD_MPV_ARGS", "").split()
+        args.append(path)
+        self._proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._s = None
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            if self._proc.poll() is not None:
+                raise RuntimeError(f"mpv exited immediately (code {self._proc.returncode})")
+            if os.path.exists(self._sock_path):
+                try:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(0.4)
+                    s.connect(self._sock_path)
+                    self._s = s
+                    break
+                except OSError:
+                    pass
+            time.sleep(0.03)
+        if self._s is None:
+            _kill_proc(self._proc)
+            raise RuntimeError("mpv IPC socket did not appear")
+
+    def _cmd(self, *args):
+        with self._lock:
+            self._rid += 1
+            rid = self._rid
+            self._s.sendall((json.dumps({"command": list(args), "request_id": rid}) + "\n").encode())
+            deadline = time.time() + 1.0
+            while time.time() < deadline:
+                while b"\n" in self._buf:
+                    line, self._buf = self._buf.split(b"\n", 1)
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if msg.get("request_id") == rid:
+                        if msg.get("error") != "success":
+                            raise RuntimeError(str(msg.get("error")))
+                        return msg.get("data")
+                try:
+                    chunk = self._s.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    raise ConnectionError("mpv closed the IPC socket")
+                self._buf += chunk
+            raise TimeoutError("mpv IPC timeout")
+
+    def alive(self) -> bool:
+        return self._proc.poll() is None
+
+    def position(self) -> Optional[float]:
+        try:
+            v = self._cmd("get_property", "time-pos")
+            return float(v) if v is not None else None
+        except Exception:
+            return None
+
+    def set_pause(self, paused: bool):
+        try: self._cmd("set_property", "pause", bool(paused))
+        except Exception as e: log.warning("mpv pause failed: %s", e)
+
+    def seek(self, raw: float) -> bool:
+        try:
+            self._cmd("seek", float(raw), "absolute+exact")
+            return True
+        except Exception as e:
+            log.warning("mpv seek failed: %s", e)
+            return False
+
+    def set_speed(self, speed: float) -> bool:
+        try:
+            self._cmd("set_property", "speed", float(speed))
+            return True
+        except Exception as e:
+            log.warning("mpv speed failed: %s", e)
+            return False
+
+    def stop(self):
+        try:
+            if self._proc.poll() is None and self._s is not None:
+                self._s.settimeout(0.2)
+                self._s.sendall(b'{"command": ["quit"]}\n')
+        except Exception:
+            pass
+        _kill_proc(self._proc)
+        try: self._s and self._s.close()
+        except Exception: pass
+        try: os.unlink(self._sock_path)
+        except OSError: pass
+
+
+# ─── Player ───────────────────────────────────────────────────────────────────
+
+class _Run:
+    """One playback attempt.  Threads of an abandoned run can never touch the
+    player: every state write is guarded by `player._run_ctx is run`."""
+    def __init__(self):
+        self.stop = threading.Event()
+        self.cmds: "queue.Queue[tuple]" = queue.Queue()
+
+
 class Player:
     def __init__(self):
         self.state         = "idle"
@@ -1561,23 +2156,22 @@ class Player:
         self.total_chunks  = 0
         self.error_msg     = ""
         self.notice        = ""      # transient info line (e.g. engine fallback)
-        self.est_char_pos  = 0
-        self.play_start_ts = 0.0
         self.chapter_len   = 0
-        self._chars_per_sec = 11.67   # fallback only; superseded by timing_map
-        self._timing_map: List[tuple] = []   # [(playback_secs, char_offset), ...]
-        self._proc         = None
-        self._thread       = None
-        self._stop_evt     = threading.Event()
-        self._pause_evt    = threading.Event()
-        self._pause_ts     = 0.0
-        self._paused_total = 0.0
+        self.raw_pos       = 0.0     # position in the 1.0x audio, seconds
+        self.duration      = 0.0     # chapter length at 1.0x, seconds
+        self.speed         = 1.0
+        self.est_char_pos  = 0       # char currently being spoken (word, else sentence start)
+        self.hl_sentence: Optional[Tuple[int, int]] = None
+        self.hl_word:     Optional[Tuple[int, int]] = None
+        self.timeline: Optional[Timeline] = None
         self.on_done       = None
-        self._seeking      = False        # True while seek() swaps the ffplay process
-        # Seek support: stored after synthesis so seek() can restart ffplay
-        self._playlist_path: Optional[str] = None
-        self._current_speed: float = 1.0
-        self._afchain: List[str] = []          # pre-built atempo filter chain
+        self._audio        = None
+        self._audio_path   = ""
+        self._thread       = None
+        self._run_ctx: Optional[_Run] = None
+        self._pause_want   = False
+        self._paused       = False
+        self._mpv_failed   = False
         # F5-TTS animation
         self._anim_idx     = 0
         self._anim_ts      = 0.0
@@ -1592,357 +2186,279 @@ class Player:
             self._anim_idx += 1
             self._anim_ts = now
 
-    def play(self, text: str, voice: str, speed: float, engine: str):
-        self.stop()
-        self.notice = ""
-        self._stop_evt.clear()
-        self._pause_evt.clear()
-        self._paused_total = 0.0
-        self.chapter_len   = len(text)
-        self.est_char_pos  = 0
+    @property
+    def backend_name(self) -> str:
+        a = self._audio
+        if a is not None:
+            return a.name
+        return "mpv" if (_want_mpv() and not self._mpv_failed) else "ffplay"
+
+    # ── Public control ────────────────────────────────────────────────────────
+
+    def play(self, text: str, voice: str, speed: float, engine: str, start_char: int = 0):
+        """Synthesise `text` live, then play it."""
+        self._begin()
+        run = self._run_ctx
         self._thread = threading.Thread(
-            target=self._run, args=(text, voice, speed, engine), daemon=True)
+            target=self._run_live, args=(run, text, voice, speed, engine, start_char), daemon=True)
         self._thread.start()
 
-    def _run(self, text: str, voice: str, speed: float, engine: str):
-        mgr = get_manager()
-        is_f5    = (engine == "f5-tts")
-        is_edge  = (engine == "edge-tts")
-        self.state = "generating" if is_f5 else "loading"
+    def play_cached(self, audio: str, meta: dict, text: str, speed: float, start_char: int = 0):
+        """Play a pre-synthesised chapter (cache hit)."""
+        self._begin()
+        run = self._run_ctx
+        self._thread = threading.Thread(
+            target=self._playback, args=(run, audio, meta, text, speed, start_char, None), daemon=True)
+        self._thread.start()
+
+    def _begin(self):
+        self.stop()
+        self.notice = ""
         self.error_msg = ""
-        tmpdir = tempfile.mkdtemp(prefix="readaloud_")
-        log.debug("Player._run engine=%s voice=%s speed=%s len=%d", engine, voice, speed, len(text))
-
-        chunks = split_text(text)
-        self.total_chunks = len(chunks)
-        audio_files  = []
-        ext          = mgr.output_ext(engine)
-        # Accumulated WordBoundary events from Edge TTS (absolute char offsets)
-        edge_wb_map: List[tuple] = []   # [(audio_secs, char_offset_in_full_text)]
-        chunk_char_offsets: List[int] = []  # where each chunk starts in full text
-
-        # Build chunk start offsets (mirrors split_text logic)
-        pos = 0
-        for chunk in chunks:
-            chunk_char_offsets.append(pos)
-            pos += len(chunk) + 1
-
-        for i, chunk in enumerate(chunks):
-            if self._stop_evt.is_set():
-                break
-            self.chunk_idx = i
-            if is_f5:
-                self._tick_anim()
-            outfile = os.path.join(tmpdir, f"chunk_{i:04d}{ext}")
-
-            if is_edge:
-                backend = mgr._backends["edge-tts"]
-                ok, wb_events = backend.generate_chunk_with_timing(chunk, voice, speed, outfile)
-                if ok and wb_events:
-                    # chunk_audio_start: cumulative playback time of prior chunks
-                    # WB offset `t` is raw audio time (pre-atempo) → divide by speed
-                    chunk_audio_start = sum(
-                        _audio_duration(audio_files[j]) / speed
-                        for j in range(len(audio_files))
-                    ) if audio_files else 0.0
-                    for (t, c) in wb_events:
-                        edge_wb_map.append((
-                            chunk_audio_start + t / speed,
-                            chunk_char_offsets[i] + c
-                        ))
-            else:
-                ok = mgr.synthesize(engine, chunk, voice, speed, outfile)
-
-            if not ok:
-                backend = mgr._backends.get(engine)
-                detail = getattr(backend, "last_error", "") or f"synthesis failed on chunk {i+1}"
-                log.error("%s: %s", engine, detail)
-                fb = None if self._stop_evt.is_set() else mgr.fallback_for(engine)
-                if fb:
-                    # Restart the whole chapter on the offline engine — mixing
-                    # mp3 and wav chunks in one concat playlist is not safe.
-                    fb_engine, fb_voice = fb
-                    self.notice = (f"{ENGINE_META[engine]['label']}: {detail}"
-                                   f" — using {ENGINE_META[fb_engine]['label']}")
-                    log.warning("falling back %s -> %s (%s)", engine, fb_engine, fb_voice)
-                    self._cleanup(tmpdir)
-                    self._run(text, fb_voice, speed, fb_engine)
-                    return
-                self.state = "error"
-                self.error_msg = f"{engine}: {detail}"
-                self._cleanup(tmpdir); return
-            if not os.path.exists(outfile):
-                self.state = "error"
-                self.error_msg = f"{engine}: no output file produced"
-                log.error(self.error_msg)
-                self._cleanup(tmpdir); return
-            audio_files.append(outfile)
-            log.debug("chunk %d/%d generated", i+1, len(chunks))
-
-        if self._stop_evt.is_set() or not audio_files:
-            self._cleanup(tmpdir)
-            self.state = "idle"; return
-
-        # Build timing map
-        if is_edge and edge_wb_map:
-            self._timing_map = [(0.0, 0)] + edge_wb_map
-            log.debug("EdgeTTS timing map: %d events", len(self._timing_map))
-        else:
-            self._timing_map = _build_timing_map(chunks, audio_files, speed)
-            log.debug("Duration timing map: %d events", len(self._timing_map))
-
-        playlist = os.path.join(tmpdir, "playlist.txt")
-        with open(playlist, "w") as f:
-            for af in audio_files:
-                f.write(f"file '{af}'\n")
-
-        # Speed filter via atempo
-        tempo = speed
-        chain = []
-        while tempo > 2.0:
-            chain.append("atempo=2.0"); tempo /= 2.0
-        chain.append(f"atempo={tempo:.3f}")
-
-        # Persist so seek() can restart ffplay without re-synthesis
-        self._playlist_path = playlist
-        self._current_speed = speed
-        self._afchain       = chain
-
-        self.state = "playing"
-        self.play_start_ts = time.time()
-        log.debug("playback start, timing_map entries=%d", len(self._timing_map))
-
-        try:
-            self._proc = subprocess.Popen(
-                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-                 "-f", "concat", "-safe", "0", "-i", playlist,
-                 "-af", ",".join(chain)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL)
-            while True:
-                _p = self._proc
-                if _p.poll() is not None:
-                    # ffplay exited — unless seek() is swapping the process
-                    if self._seeking or self._proc is not _p:
-                        time.sleep(0.05); continue
-                    break
-                if self._stop_evt.is_set():
-                    _kill_proc(_p); break
-                if self._pause_evt.is_set():
-                    self._proc.send_signal(signal.SIGSTOP)
-                    self.state = "paused"
-                    self._pause_ts = time.time()
-                    while self._pause_evt.is_set() and not self._stop_evt.is_set():
-                        time.sleep(0.1)
-                    if not self._stop_evt.is_set():
-                        self._paused_total += time.time() - self._pause_ts
-                        self._proc.send_signal(signal.SIGCONT)
-                        self.state = "playing"
-                else:
-                    elapsed = time.time() - self.play_start_ts - self._paused_total
-                    self.est_char_pos = min(
-                        _lookup_timing(self._timing_map, elapsed),
-                        self.chapter_len)
-                time.sleep(0.1)
-        except Exception as e:
-            self.state = "error"; self.error_msg = str(e)
-            log.exception("ffplay error")
-            self._cleanup(tmpdir); return
-
-        self._cleanup(tmpdir)
-        if not self._stop_evt.is_set():
-            self.state = "done"
-            log.debug("chapter done")
-            if self.on_done:
-                self.on_done()
-
-    def toggle_pause(self):
-        if self.state == "playing":
-            self._pause_evt.set()
-        elif self.state == "paused":
-            self._pause_evt.clear()
+        self._run_ctx = _Run()
+        self._pause_want = False
+        self._paused = False
+        self.chapter_len = 0
+        self.raw_pos = 0.0
+        self.duration = 0.0
+        self.est_char_pos = 0
+        self.hl_sentence = self.hl_word = None
+        self.timeline = None
 
     def stop(self):
-        self._stop_evt.set()
-        self._pause_evt.clear()
-        _kill_proc(self._proc)
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3)
+        run, self._run_ctx = self._run_ctx, None
+        if run:
+            run.stop.set()
+        a = self._audio
+        if a is not None:
+            a.stop()
+        th = self._thread
+        if th and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=3)
+        self._audio = None
+        self._thread = None
         self.state = "idle"
         self.est_char_pos = 0
+        self.raw_pos = 0.0
+        self.hl_sentence = self.hl_word = None
         log.debug("player stopped")
+
+    def toggle_pause(self):
+        if self.state in ("playing", "paused"):
+            self._pause_want = not self._pause_want
+
+    def seek_raw(self, raw: float, snap: bool = False) -> bool:
+        run, tl = self._run_ctx, self.timeline
+        if run is None or tl is None or self.state not in ("playing", "paused"):
+            return False
+        if snap:
+            raw = tl.sent[tl.sentence_at(raw)]
+        run.cmds.put(("seek", raw))
+        return True
+
+    def skip(self, delta: int) -> bool:
+        tl = self.timeline
+        if tl is None or self.state not in ("playing", "paused"):
+            return False
+        tgt = tl.skip_target(self.raw_pos, delta)
+        return self.seek_raw(tgt) if tgt is not None else False
 
     def set_speed(self, new_speed: float) -> bool:
         """Change the speed of the chapter that is already playing (or paused)
-        — no re-synthesis, no re-billing.  The playlist is already on disk, so
-        we only swap the atempo chain, rescale the timing map and restart
-        ffplay at the same spot in the audio.  Returns False when there is
-        nothing live to retime (still loading, idle, ...) so the caller can
-        fall back to a restart."""
-        if (self.state not in ("playing", "paused") or not self._playlist_path
-                or not os.path.exists(self._playlist_path)):
+        — no re-synthesis, no re-billing.  Returns False when nothing is live
+        (still loading, idle) so the caller can fall back to a restart."""
+        run = self._run_ctx
+        if run is None or self.state not in ("playing", "paused") or self._audio is None:
             return False
-        old = self._current_speed
-        if new_speed == old:
-            return True
-        paused  = (self.state == "paused")
-        ref     = self._pause_ts if paused else time.time()
-        elapsed = max(0.0, ref - self.play_start_ts - self._paused_total)
-        raw_pos = elapsed * old                 # position inside the source audio
-        ratio   = old / new_speed
-        self._timing_map = [(t * ratio, c) for t, c in self._timing_map]
-        tempo, chain = new_speed, []
-        while tempo > 2.0:
-            chain.append("atempo=2.0"); tempo /= 2.0
-        chain.append(f"atempo={tempo:.3f}")
-        self._current_speed = new_speed
-        self._afchain       = chain
-        log.info("set_speed: %.2fx -> %.2fx at raw %.2fs (paused=%s)",
-                 old, new_speed, raw_pos, paused)
-        self.seek(raw_pos / new_speed, keep_paused=paused)
+        run.cmds.put(("speed", new_speed))
         return True
 
-    def seek(self, target_secs: float, keep_paused: bool = False):
-        """Restart ffplay at target_secs of *playback* time — no re-synthesis.
-        ffplay's -ss seeks the raw (pre-atempo) input, so the position handed
-        to it is target_secs * speed.  If keep_paused and we are paused, the
-        new process is frozen (SIGSTOP) straight away and we stay paused;
-        otherwise a seek resumes playback.  Falls back silently if no playlist
-        is available."""
-        if not self._playlist_path or not os.path.exists(self._playlist_path):
-            log.warning("seek: no playlist available")
+    # ── Worker threads ────────────────────────────────────────────────────────
+
+    def _mine(self, run: _Run) -> bool:
+        return self._run_ctx is run and not run.stop.is_set()
+
+    def _run_live(self, run: _Run, text: str, voice: str, speed: float,
+                  engine: str, start_char: int):
+        mgr = get_manager()
+        is_f5 = (engine == "f5-tts")
+        if not self._mine(run):
             return
-        paused = keep_paused and self.state == "paused"
-        # Swap the ffplay process in place.  _seeking tells the playback loop
-        # the old process exiting is expected, so it neither ends the chapter,
-        # fires on_done, nor cleans up the playlist files we are about to reuse.
-        self._seeking = True
-        try:
-            now = time.time()
-            # The pause loop does `_paused_total += time.time() - _pause_ts`
-            # when it wakes; pointing _pause_ts at "now" keeps that ~0.
-            self._pause_ts = now
-            if not paused:
-                self._pause_evt.clear()
-            _kill_proc(self._proc)
-            self._paused_total = 0.0
-            self.play_start_ts = now - target_secs   # clock appears to start at target
-            # Adjust est_char_pos immediately so highlight snaps to target sentence
-            self.est_char_pos  = min(
-                _lookup_timing(self._timing_map, target_secs),
-                self.chapter_len)
-            self.state = "paused" if paused else "playing"
-            raw_secs = target_secs * self._current_speed
-            log.info("seek: restarting ffplay at %.2fs playback (%.2fs source)",
-                     target_secs, raw_secs)
-            try:
-                self._proc = subprocess.Popen(
-                    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-                     "-ss", f"{raw_secs:.3f}",
-                     "-f", "concat", "-safe", "0", "-i", self._playlist_path,
-                     "-af", ",".join(self._afchain)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL)
-                if paused:
-                    self._proc.send_signal(signal.SIGSTOP)
-            except Exception as e:
-                self.state = "error"
-                self.error_msg = f"seek ffplay error: {e}"
-                log.error(self.error_msg)
-        finally:
-            self._seeking = False
-
-    def play_cached(self, playlist: str, audio_dir: str,
-                    chapter_len: int, speed: float,
-                    timing_map: Optional[List[tuple]] = None):
-        """Start playback from a pre-synthesized playlist (cache hit).
-        timing_map, if provided, is used for accurate position tracking.
-        """
-        self.stop()
-        self.notice = ""
-        self._stop_evt.clear()
-        self._pause_evt.clear()
-        self._paused_total = 0.0
-        self.chapter_len   = chapter_len
-        self.est_char_pos  = 0
-        self._timing_map   = timing_map or []
-        self._thread = threading.Thread(
-            target=self._run_cached, args=(playlist, speed), daemon=True)
-        self._thread.start()
-
-    def _run_cached(self, playlist: str, speed: float):
-        """ffplay loop for a pre-built playlist; uses timing_map for position."""
-        tempo = speed
-        chain = []
-        while tempo > 2.0:
-            chain.append("atempo=2.0"); tempo /= 2.0
-        chain.append(f"atempo={tempo:.3f}")
-
-        self._playlist_path = playlist
-        self._current_speed = speed
-        self._afchain       = chain
-
-        self.state = "playing"
-        self.play_start_ts = time.time()
+        self.state = "generating" if is_f5 else "loading"
         self.error_msg = ""
-        log.debug("play_cached: %s, timing_map entries=%d", playlist, len(self._timing_map))
+        tmpdir = tempfile.mkdtemp(prefix="readaloud_")
+        log.debug("Player live engine=%s voice=%s speed=%s len=%d", engine, voice, speed, len(text))
+
+        def progress(i, n):
+            if self._mine(run):
+                self.chunk_idx, self.total_chunks = i, n
+                if is_f5:
+                    self._tick_anim()
 
         try:
-            self._proc = subprocess.Popen(
-                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-                 "-f", "concat", "-safe", "0", "-i", playlist,
-                 "-af", ",".join(chain)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL)
-            while True:
-                _p = self._proc
-                if _p.poll() is not None:
-                    # ffplay exited — unless seek() is swapping the process
-                    if self._seeking or self._proc is not _p:
-                        time.sleep(0.05); continue
-                    break
-                if self._stop_evt.is_set():
-                    _kill_proc(_p); break
-                if self._pause_evt.is_set():
-                    self._proc.send_signal(signal.SIGSTOP)
-                    self.state = "paused"
-                    self._pause_ts = time.time()
-                    while self._pause_evt.is_set() and not self._stop_evt.is_set():
-                        time.sleep(0.1)
-                    if not self._stop_evt.is_set():
-                        self._paused_total += time.time() - self._pause_ts
-                        self._proc.send_signal(signal.SIGCONT)
-                        self.state = "playing"
-                else:
-                    elapsed = time.time() - self.play_start_ts - self._paused_total
-                    if self._timing_map:
-                        self.est_char_pos = min(
-                            _lookup_timing(self._timing_map, elapsed),
-                            self.chapter_len)
-                    else:
-                        # Fallback WPM estimate if no timing map saved
-                        cps = 140 / 60 * 5 * speed
-                        self.est_char_pos = min(int(elapsed * cps), self.chapter_len)
-                time.sleep(0.1)
-        except Exception as e:
-            self.state = "error"; self.error_msg = str(e)
-            log.exception("ffplay cached error")
+            res = synthesize_chapter(text, engine, voice, tmpdir, run.stop, progress)
+        except SynthError as e:
+            detail = str(e)
+            log.error("%s: %s", engine, detail)
+            fb = None if not self._mine(run) else mgr.fallback_for(engine)
+            if fb:
+                # Redo the whole chapter on the offline engine — mixing mp3 and
+                # wav chunks in one file is not safe.
+                fb_engine, fb_voice = fb
+                self.notice = (f"{ENGINE_META[engine]['label']}: {detail}"
+                               f" — using {ENGINE_META[fb_engine]['label']}")
+                log.warning("falling back %s -> %s (%s)", engine, fb_engine, fb_voice)
+                self._cleanup(tmpdir)
+                self._run_live(run, text, fb_voice, speed, fb_engine, start_char)
+                return
+            self._cleanup(tmpdir)
+            if self._mine(run):
+                self.state = "error"
+                self.error_msg = f"{engine}: {detail}"
             return
+        except Exception as e:
+            log.exception("synthesis crashed")
+            self._cleanup(tmpdir)
+            if self._mine(run):
+                self.state = "error"
+                self.error_msg = f"{engine}: {type(e).__name__}: {e}"
+            return
+        if res is None or not self._mine(run):
+            self._cleanup(tmpdir)
+            if self._mine(run):
+                self.state = "idle"
+            return
+        audio, meta = res
+        self._playback(run, audio, meta, text, speed, start_char, tmpdir)
 
-        if not self._stop_evt.is_set():
-            self.state = "done"
-            log.debug("cached chapter done")
-            if self.on_done:
-                self.on_done()
+    def _make_audio(self, path: str, start_raw: float, speed: float, paused: bool = False):
+        if _want_mpv() and not self._mpv_failed:
+            try:
+                return _MpvAudio(path, start_raw, speed, paused)
+            except Exception as e:
+                self._mpv_failed = True
+                self.notice = f"mpv failed ({e}) — using ffplay"
+                log.warning("mpv unavailable: %s", e)
+        return _FfplayAudio(path, start_raw, speed, paused)
+
+    def _update_hl(self, raw: float):
+        tl = self.timeline
+        if tl is None or not tl.spans:
+            return
+        sent = tl.spans[tl.sentence_at(raw)]
+        word = tl.word_at(raw)
+        if word and not (sent[0] <= word[0] < sent[1] + 1):
+            word = None
+        self.hl_sentence, self.hl_word = sent, word
+        self.est_char_pos = word[0] if word else sent[0]
+
+    def _respawn(self, run: _Run, start_raw: float, speed: float):
+        old = self._audio
+        if old is not None:
+            old.stop()
+        try:
+            self._audio = self._make_audio(self._audio_path, start_raw, speed, self._paused)
+        except Exception as e:
+            log.exception("respawn failed")
+            self._audio = None
+            if self._mine(run):
+                self.state = "error"
+                self.error_msg = f"playback: {e}"
+            run.stop.set()
+
+    def _drain_cmds(self, run: _Run):
+        while True:
+            try:
+                cmd, arg = run.cmds.get_nowait()
+            except queue.Empty:
+                return
+            a = self._audio
+            if a is None:
+                return
+            if cmd == "seek":
+                raw = max(0.0, min(float(arg), max(0.0, self.duration - 0.2)))
+                if not a.seek(raw):
+                    self._respawn(run, raw, self.speed)
+                self.raw_pos = raw
+                self._update_hl(raw)
+            elif cmd == "speed":
+                new = float(arg)
+                if not a.set_speed(new):
+                    self._respawn(run, self.raw_pos, new)
+                self.speed = new
+
+    def _playback(self, run: _Run, audio: str, meta: dict, text: str, speed: float,
+                  start_char: int, tmpdir: Optional[str]):
+        if not self._mine(run):
+            self._cleanup(tmpdir); return
+        tl = Timeline(sentence_spans(text), meta)
+        self.timeline    = tl
+        self.duration    = float(meta.get("dur") or 0.0)
+        self.chapter_len = len(text)
+        self.speed       = speed
+        self._audio_path = audio
+        start_raw = tl.time_for_char(start_char) if start_char > 0 else 0.0
+        self.raw_pos = start_raw
+        self._update_hl(start_raw)
+        try:
+            self._audio = self._make_audio(audio, start_raw, speed)
+        except Exception as e:
+            log.exception("could not start playback")
+            self._cleanup(tmpdir)
+            if self._mine(run):
+                self.state = "error"
+                self.error_msg = f"playback: {e}"
+            return
+        self.state = "playing"
+        log.debug("playback start via %s at %.1fs, dur=%.1fs", self._audio.name, start_raw, self.duration)
+        try:
+            while not run.stop.is_set():
+                self._drain_cmds(run)
+                a = self._audio
+                if a is None:
+                    break
+                if self._pause_want != self._paused:
+                    a.set_pause(self._pause_want)
+                    self._paused = self._pause_want
+                    self.state = "paused" if self._paused else "playing"
+                if not a.alive():
+                    break
+                pos = a.position()
+                if pos is not None:
+                    self.raw_pos = max(0.0, min(pos, self.duration or pos))
+                    self._update_hl(self.raw_pos)
+                time.sleep(0.05)
+        except Exception as e:
+            log.exception("playback loop error")
+            if self._mine(run):
+                self.state = "error"
+                self.error_msg = str(e)
+        finally:
+            a, self._audio = self._audio, None
+            if a is not None:
+                a.stop()
+            self._cleanup(tmpdir)
+        if not self._mine(run) or self.state == "error":
+            return
+        if self.duration and self.raw_pos < self.duration - 2.5:
+            self.state = "error"
+            self.error_msg = f"player exited early at {self.raw_pos:.0f}s of {self.duration:.0f}s"
+            log.error(self.error_msg)
+            return
+        self.state = "done"
+        log.debug("chapter done")
+        if self.on_done:
+            self.on_done()
 
     def _cleanup(self, tmpdir):
-        try: shutil.rmtree(tmpdir, ignore_errors=True)
-        except: pass
+        if tmpdir:
+            try: shutil.rmtree(tmpdir, ignore_errors=True)
+            except Exception: pass
 
 
 # ─── Preload cache ────────────────────────────────────────────────────────────
 
-CACHE_DIR    = CONFIG_DIR / "cache"
+CACHE_DIR     = CONFIG_DIR / "cache"
 PRELOAD_AHEAD = 2   # how many chapters ahead to pre-synthesize
 
 class PreloadCache:
@@ -1952,26 +2468,23 @@ class PreloadCache:
     engine/voice/speed changes only when the key still matches.
 
     Key format:  {ch_idx}_{engine}_{voice}
-    Speed is NOT part of the key: no engine's audio depends on it (ffplay's
-    atempo applies it at playback), so changing speed reuses the cache — which
-    matters for Azure, where every re-synthesis is billed.  timing.json is
-    stored at 1.0x and divided by the playback speed when loaded.
+    Speed is NOT part of the key: no engine's audio depends on it (it is applied
+    at playback), so changing speed reuses the cache — which matters for Azure,
+    where every re-synthesis is billed.  All timings are stored at 1.0x.
     Each entry contains:
-        chunk_NNNN.{ext}  — audio files
-        playlist.txt      — ffplay concat playlist
-        .done             — sentinel written last (entry only usable when present)
+        chapter.{ext}  — the whole chapter as ONE seekable audio file
+        meta.json      — duration + sentence / word timing tables
+        .done          — sentinel written last (entry only usable when present)
     """
 
     def __init__(self):
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self._lock     = threading.Lock()
-        # Online engines (Edge / Azure) rate-limit parallel connections: the
-        # live chapter plus two preload workers made three simultaneous
-        # requests.  Preloads for online engines now run one chapter at a time.
+        # Online engines (Edge / Azure) rate-limit parallel connections: preloads
+        # for online engines run one chapter at a time.
         self._online_lock = threading.Lock()
         self._workers: Dict[int, threading.Thread] = {}   # ch_idx → thread
         self._cancel:  Dict[int, threading.Event]  = {}   # ch_idx → stop event
-        # Clean up stale cache entries from previous sessions on startup
         self._gc()
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -1982,36 +2495,31 @@ class PreloadCache:
         return f"{ch_idx}_{safe_eng}_{safe_voice}"     # `speed` kept for call-site compat
 
     def warm(self, ch_idx: int, engine: str, voice: str, speed: float) -> bool:
-        """Return True if a complete cached entry exists for this chapter."""
+        """True if a complete cached entry exists for this chapter."""
         entry = CACHE_DIR / self.key(ch_idx, engine, voice, speed)
-        return (entry / ".done").exists()
+        return (entry / ".done").exists() and (entry / "meta.json").exists()
 
-    def get_playlist(self, ch_idx: int, engine: str, voice: str,
-                     speed: float) -> Optional[tuple]:
-        """Return (playlist_path, timing_map) if cache is warm, else None.
-        timing_map may be [] if not saved (old cache entry).
-        """
+    def get_entry(self, ch_idx: int, engine: str, voice: str,
+                  speed: float) -> Optional[tuple]:
+        """(audio_path, meta) if the cache is warm, else None."""
         entry = CACHE_DIR / self.key(ch_idx, engine, voice, speed)
-        pl    = entry / "playlist.txt"
-        if not ((entry / ".done").exists() and pl.exists()):
+        if not self.warm(ch_idx, engine, voice, speed):
             return None
-        timing_map: List[tuple] = []
-        timing_file = entry / "timing.json"
-        if timing_file.exists():
-            try:
-                raw = json.loads(timing_file.read_text())
-                timing_map = [(x[0] / speed, x[1]) for x in raw]   # stored at 1.0x
-            except Exception as e:
-                log.warning("preload: failed to read timing.json ch=%d: %s", ch_idx, e)
-        return str(pl), timing_map
+        try:
+            meta = json.loads((entry / "meta.json").read_text())
+        except Exception as e:
+            log.warning("preload: unreadable meta.json ch=%d: %s", ch_idx, e)
+            return None
+        audio = entry / str(meta.get("file", ""))
+        if not audio.is_file():
+            return None
+        return str(audio), meta
 
     def prime(self, chapters: list, from_idx: int,
               engine: str, voice: str, speed: float):
-        """
-        Kick off background synthesis for the next PRELOAD_AHEAD chapters
+        """Kick off background synthesis for the next PRELOAD_AHEAD chapters
         starting at from_idx.  Already-warm or already-running entries are
-        skipped.  Entries for chapters we no longer need are cancelled.
-        """
+        skipped.  Entries for chapters we no longer need are cancelled."""
         wanted = set()
         for offset in range(1, PRELOAD_AHEAD + 1):
             ci = from_idx + offset
@@ -2019,7 +2527,6 @@ class PreloadCache:
                 wanted.add(ci)
 
         with self._lock:
-            # Cancel workers we no longer need
             for ci in list(self._workers.keys()):
                 if ci not in wanted:
                     evt = self._cancel.get(ci)
@@ -2028,7 +2535,6 @@ class PreloadCache:
                     self._workers.pop(ci, None)
                     self._cancel.pop(ci, None)
 
-            # Start workers for wanted chapters not yet warm or running
             for ci in wanted:
                 if self.warm(ci, engine, voice, speed):
                     continue
@@ -2066,7 +2572,6 @@ class PreloadCache:
             if evt:
                 evt.set()
             self._workers.pop(ch_idx, None)
-        # Remove all keys that start with this chapter index
         prefix = f"{ch_idx}_"
         try:
             for entry in CACHE_DIR.iterdir():
@@ -2076,7 +2581,7 @@ class PreloadCache:
             pass
 
     def status(self, ch_idx: int, engine: str, voice: str, speed: float) -> str:
-        """Return 'warm'|'loading'|'idle' for debug display."""
+        """'warm'|'loading'|'idle' for debug display."""
         if self.warm(ch_idx, engine, voice, speed):
             return "warm"
         with self._lock:
@@ -2089,8 +2594,7 @@ class PreloadCache:
 
     def _synthesize(self, ch_idx: int, text: str, engine: str,
                     voice: str, speed: float, cancel: threading.Event):
-        """Serialise online-engine preloads (see _online_lock); offline
-        engines keep running in parallel."""
+        """Serialise online-engine preloads; offline engines run in parallel."""
         if ENGINE_META.get(engine, {}).get("type") != "online":
             self._synthesize_impl(ch_idx, text, engine, voice, speed, cancel)
             return
@@ -2105,18 +2609,13 @@ class PreloadCache:
 
     def _synthesize_impl(self, ch_idx: int, text: str, engine: str,
                          voice: str, speed: float, cancel: threading.Event):
-        mgr      = get_manager()
-        is_edge  = (engine == "edge-tts")
-        k        = self.key(ch_idx, engine, voice, speed)
-        entry    = CACHE_DIR / k
-        done     = entry / ".done"
-
-        # Another process may have already written this entry
-        if done.exists():
+        k     = self.key(ch_idx, engine, voice, speed)
+        entry = CACHE_DIR / k
+        if self.warm(ch_idx, engine, voice, speed):
             log.debug("preload: ch=%d already warm, skipping", ch_idx)
             return
 
-        # Use a tmp subdir then rename to avoid partial reads
+        # Build in a tmp dir, then rename, so a half-written entry is never read.
         tmp_entry = CACHE_DIR / (k + ".tmp")
         try:
             shutil.rmtree(str(tmp_entry), ignore_errors=True)
@@ -2124,84 +2623,31 @@ class PreloadCache:
         except Exception as e:
             log.warning("preload: mkdir failed ch=%d: %s", ch_idx, e)
             return
-
-        chunks = split_text(text)
-        ext    = mgr.output_ext(engine)
-        audio_files   = []
-        edge_wb_map: List[tuple] = []
-
-        # Build chunk start offsets
-        chunk_char_offsets: List[int] = []
-        pos = 0
-        for chunk in chunks:
-            chunk_char_offsets.append(pos)
-            pos += len(chunk) + 1
-
-        for i, chunk in enumerate(chunks):
-            if cancel.is_set():
-                shutil.rmtree(str(tmp_entry), ignore_errors=True)
-                log.debug("preload: ch=%d cancelled at chunk %d", ch_idx, i)
-                return
-            outfile = str(tmp_entry / f"chunk_{i:04d}{ext}")
-
-            if is_edge:
-                backend = mgr._backends["edge-tts"]
-                ok, wb_events = backend.generate_chunk_with_timing(chunk, voice, speed, outfile)
-                if ok and wb_events:
-                    # timings kept at 1.0x; get_playlist() scales by speed
-                    chunk_audio_start = sum(
-                        _audio_duration(audio_files[j])
-                        for j in range(len(audio_files))
-                    ) if audio_files else 0.0
-                    for (t, c) in wb_events:
-                        edge_wb_map.append((
-                            chunk_audio_start + t,
-                            chunk_char_offsets[i] + c
-                        ))
-            else:
-                ok = mgr.synthesize(engine, chunk, voice, speed, outfile)
-
-            if not ok or not os.path.exists(outfile):
-                shutil.rmtree(str(tmp_entry), ignore_errors=True)
-                log.warning("preload: ch=%d synthesis failed chunk %d (%s: %s)", ch_idx, i,
-                            engine, getattr(mgr._backends.get(engine), "last_error", ""))
-                return
-            audio_files.append(outfile)
-            log.debug("preload: ch=%d chunk %d/%d done", ch_idx, i+1, len(chunks))
-
-        if cancel.is_set():
+        try:
+            res = synthesize_chapter(text, engine, voice, str(tmp_entry), cancel)
+        except SynthError as e:
+            log.warning("preload: ch=%d synthesis failed (%s: %s)", ch_idx, engine, e)
             shutil.rmtree(str(tmp_entry), ignore_errors=True)
             return
-
-        # Build and save timing map
-        if is_edge and edge_wb_map:
-            timing_map = [(0.0, 0)] + edge_wb_map
-        else:
-            timing_map = _build_timing_map(chunks, audio_files, 1.0)
-
-        # Write playlist using final paths (after rename)
-        final_audio = [str(entry / Path(af).name) for af in audio_files]
-        pl_path = tmp_entry / "playlist.txt"
-        with open(pl_path, "w") as f:
-            for af in final_audio:
-                f.write(f"file '{af}'\n")
-
-        timing_path = tmp_entry / "timing.json"
+        except Exception:
+            log.exception("preload: ch=%d crashed", ch_idx)
+            shutil.rmtree(str(tmp_entry), ignore_errors=True)
+            return
+        if res is None or cancel.is_set():
+            shutil.rmtree(str(tmp_entry), ignore_errors=True)
+            log.debug("preload: ch=%d cancelled", ch_idx)
+            return
+        audio, meta = res
         try:
-            timing_path.write_text(json.dumps(timing_map))
-        except Exception as e:
-            log.warning("preload: failed to write timing.json ch=%d: %s", ch_idx, e)
-
-        # Atomic rename tmp → final
-        try:
+            (tmp_entry / "meta.json").write_text(json.dumps(meta))
             if entry.exists():
                 shutil.rmtree(str(entry), ignore_errors=True)
             tmp_entry.rename(entry)
             (entry / ".done").touch()
-            log.info("preload: ch=%d warm (%d chunks, %d timing events, engine=%s)",
-                     ch_idx, len(chunks), len(timing_map), engine)
+            log.info("preload: ch=%d warm (%.0fs audio, %d sentences, engine=%s)",
+                     ch_idx, meta.get("dur", 0), len(meta.get("sent", [])), engine)
         except Exception as e:
-            log.warning("preload: rename failed ch=%d: %s", ch_idx, e)
+            log.warning("preload: finalise failed ch=%d: %s", ch_idx, e)
             shutil.rmtree(str(tmp_entry), ignore_errors=True)
 
     def _gc(self):
@@ -2217,6 +2663,317 @@ class PreloadCache:
                         pass
         except Exception:
             pass
+
+
+# ─── Remote control: unix socket + MPRIS ──────────────────────────────────────
+# `readaloud --ctl toggle` (or playerctl / media keys via MPRIS) drives a
+# running instance without focusing the terminal — bind them in Hyprland.
+
+CTL_COMMANDS = ("toggle", "play", "pause", "stop", "next", "prev",
+                "skip-fwd", "skip-back", "speed-up", "speed-down",
+                "sleep", "export", "status")
+
+
+def ctl_socket_path() -> str:
+    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    return os.path.join(base, "readaloud.sock")
+
+
+class ControlServer(threading.Thread):
+    """Line-based command socket.  Commands are queued and executed by the TUI's
+    main loop (curses is not thread-safe); `status` answers JSON directly."""
+
+    def __init__(self, tui):
+        super().__init__(daemon=True)
+        self.tui   = tui
+        self.path  = ctl_socket_path()
+        self.error = ""
+        self._srv  = None
+        self._halt = threading.Event()
+
+    def start_server(self) -> bool:
+        try:
+            if os.path.exists(self.path):
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                probe.settimeout(0.5)
+                try:
+                    probe.connect(self.path)
+                    live = True              # someone answers: another instance owns it
+                except OSError:
+                    live = False             # stale file left by a crashed run
+                finally:
+                    probe.close()
+                if live:
+                    self.error = "owned by another instance"
+                    log.warning("control socket: %s", self.error)
+                    return False
+                os.unlink(self.path)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(self.path)
+            os.chmod(self.path, 0o600)
+            s.listen(4)
+            s.settimeout(0.5)
+            self._srv = s
+            self.start()
+            return True
+        except OSError as e:
+            self.error = str(e)
+            log.warning("control socket unavailable: %s", e)
+            return False
+
+    def run(self):
+        while not self._halt.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self._handle(conn)
+            except Exception:
+                log.exception("control connection error")
+            finally:
+                try: conn.close()
+                except OSError: pass
+
+    def _handle(self, conn):
+        conn.settimeout(2.0)
+        data = b""
+        while b"\n" not in data and len(data) < 4096:
+            chunk = conn.recv(1024)
+            if not chunk:
+                break
+            data += chunk
+        cmd = data.decode("utf-8", "replace").strip()
+        if not cmd:
+            return
+        name = cmd.split()[0].lower()
+        if name == "status":
+            reply = json.dumps(self.tui.ctl_status())
+        elif name in CTL_COMMANDS:
+            self.tui._ctl_q.put(cmd)
+            reply = "ok"
+        else:
+            reply = "error: unknown command (" + ", ".join(CTL_COMMANDS) + ")"
+        conn.sendall((reply + "\n").encode())
+
+    def close(self):
+        self._halt.set()
+        try:
+            if self._srv:
+                self._srv.close()
+        except OSError:
+            pass
+        if self._srv is not None:            # never delete another instance's socket
+            try: os.unlink(self.path)
+            except OSError: pass
+
+
+def ctl_main(args: List[str]) -> int:
+    """`readaloud --ctl <command>`: talk to a running instance."""
+    if not args:
+        print("usage: readaloud --ctl <command>\n  commands: " + ", ".join(CTL_COMMANDS)
+              + "\n  sleep takes 15|30|45|60|chapter|off")
+        return 2
+    path = ctl_socket_path()
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(3.0)
+        s.connect(path)
+        s.sendall((" ".join(args) + "\n").encode())
+        reply = b""
+        while not reply.endswith(b"\n"):
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            reply += chunk
+        print(reply.decode("utf-8", "replace").strip())
+        return 0 if not reply.startswith(b"error") else 1
+    except OSError as e:
+        print(f"readaloud is not running (no control socket at {path}): {e}")
+        return 1
+
+
+class MprisService(threading.Thread):
+    """Optional MPRIS2 player (needs `pip install dbus-next`): media keys,
+    playerctl, Waybar / eww / hyprlock widgets.  Quietly stays off when
+    dbus-next or a session bus is missing (see `.error`)."""
+
+    def __init__(self, tui):
+        super().__init__(daemon=True)
+        self.tui    = tui
+        self.error  = ""
+        self.active = False
+        self._halt  = False
+
+    def stop(self):
+        self._halt = True
+
+    def run(self):
+        if os.environ.get("READALOUD_MPRIS", "1").strip().lower() in ("0", "off", "false", "no"):
+            self.error = "disabled"
+            return
+        try:
+            import asyncio
+            asyncio.run(self._main())
+        except ImportError:
+            self.error = "dbus-next not installed"
+        except Exception as e:
+            if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+                self.error = "no D-Bus session bus"
+            else:
+                self.error = f"{type(e).__name__}: {e}"[:60]
+            log.warning("MPRIS stopped: %s (%s: %s)", self.error, type(e).__name__, e)
+
+    async def _main(self):
+        import asyncio
+        from dbus_next.aio import MessageBus
+        from dbus_next.service import ServiceInterface, method, dbus_property
+        from dbus_next import Variant, PropertyAccess, RequestNameReply
+
+        tui = self.tui
+
+        def send(cmd):
+            tui._ctl_q.put(cmd)
+
+        def status():
+            return tui.ctl_status()
+
+        def metadata():
+            st = status()
+            md = {"mpris:trackid": Variant("o", f"/org/readaloud/track/{st['chapter']}"),
+                  "xesam:title":   Variant("s", st["title"] or ""),
+                  "xesam:album":   Variant("s", st["file"] or "")}
+            if st["duration"] > 0:
+                md["mpris:length"] = Variant("x", int(st["duration"] * 1_000_000))
+            return md
+
+        def playback_status():
+            return {"playing": "Playing", "paused": "Paused"}.get(status()["state"], "Stopped")
+
+        class Root(ServiceInterface):
+            def __init__(self):
+                super().__init__("org.mpris.MediaPlayer2")
+
+            @method()
+            def Raise(self): pass
+
+            @method()
+            def Quit(self): pass
+
+            @dbus_property(access=PropertyAccess.READ)
+            def CanQuit(self) -> "b": return False
+
+            @dbus_property(access=PropertyAccess.READ)
+            def CanRaise(self) -> "b": return False
+
+            @dbus_property(access=PropertyAccess.READ)
+            def HasTrackList(self) -> "b": return False
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Identity(self) -> "s": return "readaloud"
+
+            @dbus_property(access=PropertyAccess.READ)
+            def SupportedUriSchemes(self) -> "as": return []
+
+            @dbus_property(access=PropertyAccess.READ)
+            def SupportedMimeTypes(self) -> "as": return []
+
+        class PlayerIface(ServiceInterface):
+            def __init__(self):
+                super().__init__("org.mpris.MediaPlayer2.Player")
+
+            @method()
+            def Next(self): send("next")
+
+            @method()
+            def Previous(self): send("prev")
+
+            @method()
+            def Pause(self): send("pause")
+
+            @method()
+            def PlayPause(self): send("toggle")
+
+            @method()
+            def Play(self): send("play")
+
+            @method()
+            def Stop(self): send("stop")
+
+            @method()
+            def Seek(self, offset: "x"): send("skip-fwd" if offset > 0 else "skip-back")
+
+            @method()
+            def SetPosition(self, track_id: "o", position: "x"): pass
+
+            @dbus_property(access=PropertyAccess.READ)
+            def PlaybackStatus(self) -> "s": return playback_status()
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Metadata(self) -> "a{sv}": return metadata()
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Position(self) -> "x": return int(status()["position"] * 1_000_000)
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Rate(self) -> "d": return float(status()["speed"])
+
+            @dbus_property(access=PropertyAccess.READ)
+            def MinimumRate(self) -> "d": return 0.75
+
+            @dbus_property(access=PropertyAccess.READ)
+            def MaximumRate(self) -> "d": return 2.0
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Volume(self) -> "d": return 1.0
+
+            @dbus_property(access=PropertyAccess.READ)
+            def CanGoNext(self) -> "b": return True
+
+            @dbus_property(access=PropertyAccess.READ)
+            def CanGoPrevious(self) -> "b": return True
+
+            @dbus_property(access=PropertyAccess.READ)
+            def CanPlay(self) -> "b": return True
+
+            @dbus_property(access=PropertyAccess.READ)
+            def CanPause(self) -> "b": return True
+
+            @dbus_property(access=PropertyAccess.READ)
+            def CanSeek(self) -> "b": return False
+
+            @dbus_property(access=PropertyAccess.READ)
+            def CanControl(self) -> "b": return True
+
+        bus = await MessageBus().connect()
+        root, player = Root(), PlayerIface()
+        bus.export("/org/mpris/MediaPlayer2", root)
+        bus.export("/org/mpris/MediaPlayer2", player)
+        reply = await bus.request_name("org.mpris.MediaPlayer2.readaloud")
+        if reply != RequestNameReply.PRIMARY_OWNER:   # otherwise another instance has the name
+            self.error = "owned by another instance"
+            log.warning("MPRIS: %s", self.error)
+            bus.disconnect()
+            return
+        self.active = True
+        log.info("MPRIS: org.mpris.MediaPlayer2.readaloud on the session bus")
+        last = None
+        try:
+            while not self._halt:
+                await asyncio.sleep(0.5)
+                now = (playback_status(), status()["title"], status()["chapter"])
+                if now != last:
+                    last = now
+                    try:
+                        player.emit_properties_changed(
+                            {"PlaybackStatus": now[0], "Metadata": metadata()})
+                    except Exception as e:
+                        log.debug("MPRIS emit failed: %s", e)
+        finally:
+            self.active = False
+            bus.disconnect()
 
 
 # ─── TUI ──────────────────────────────────────────────────────────────────────
@@ -2270,8 +3027,43 @@ class TUI:
         self._kb   = {action: _key_code(ks) for action, ks in _merged_kb.items()}
         self._mgr         = get_manager()
         self._preload     = PreloadCache()
+        self._kb_strings = _merged_kb
         # Multi-page snake scroll: total line offset across all columns
         self._snake_scroll = 0
+        # Sub-line highlight: per-line (src_start, lead, clen) from wrap_text_map
+        self._tmeta: List[tuple] = []
+        self._tl_starts: List[int] = []
+        self._tl_lineidx: List[int] = []
+        self._hl_spans: List[tuple] = []       # [(start, end, pair_name)] for this frame
+        # Footer extras
+        self._toast_msg   = ""
+        self._toast_until = 0.0
+        self._narrow_warned = False
+        self._cbar_y, self._cbar_x0, self._cbar_bw = -1, 0, 1
+        self._cum_chars   = list(accumulate(len(t) for _, t in chapters))
+        # Overlays, timers, queues
+        self._help        = False
+        self._help_scroll = 0
+        self._sleep       = None               # None | {"mode": "time", "until": ts} | {"mode": "chapter"}
+        self._sleep_spec  = None
+        self._skip_pending = 0
+        self._skip_ts     = 0.0
+        self._skip_first  = 0.0
+        self._lower: Optional[List[str]] = None
+        self._exporting   = False
+        self._ctl_q: "queue.Queue[str]" = queue.Queue()
+        self._ctl         = None
+        self._ctl_err     = ""
+        self._mpris       = None
+        # Resume: where we stopped last time in this book
+        self._resume_ch, self._resume_pos, self._resume_saved = -1, 0, time.time()
+        try:
+            _r = self.cfg.setdefault("resume", {}).get(self._bm_key)
+            if isinstance(_r, dict) and 0 <= int(_r.get("chapter", -1)) < len(chapters):
+                self.ch_idx = self._resume_ch = int(_r["chapter"])
+                self._resume_pos = max(0, int(_r.get("pos", 0) or 0))
+        except (TypeError, ValueError):
+            pass
         self._setup_colors()
         log.info("TUI init: %s  %d chapters  engine=%s",
                  self.filename, len(chapters), cfg.get("engine"))
@@ -2330,13 +3122,23 @@ class TUI:
         # Defer to a fresh daemon thread so we're safely outside _thread.
         def _deferred():
             with self._lock:
-                if self.ch_idx < len(self.chapters) - 1:
+                if self._sleep and self._sleep.get("mode") == "chapter":
+                    self._sleep = None
+                    self._sleep_spec = None
+                    self.player.state = "idle"
+                    if self.ch_idx < len(self.chapters) - 1:
+                        self.ch_idx += 1          # ready for Space, but don't play on
+                        self._invalidate()
+                    self._toast("Sleep timer: stopped at the end of the chapter", 8)
+                elif self.ch_idx < len(self.chapters) - 1:
                     self.ch_idx += 1
                     self._invalidate()
                     self._play()
                 else:
-                    # Last chapter finished — settle to idle cleanly
+                    # Last chapter finished — settle to idle cleanly, forget the resume spot
                     self.player.state = "idle"
+                    self.cfg.setdefault("resume", {}).pop(self._bm_key, None)
+                    save_config(self.cfg)
         threading.Thread(target=_deferred, daemon=True).start()
 
     def _resolve_engine(self):
@@ -2352,7 +3154,7 @@ class TUI:
                 return fb
         return engine, voice
 
-    def _play(self):
+    def _play(self, start_char: int = 0):
         cfg_engine = self.cfg.get("engine", "edge-tts")
         engine, voice = self._resolve_engine()
         speed  = SPEEDS[self.cfg["speed_index"]]
@@ -2362,23 +3164,311 @@ class TUI:
             note = (f"{ENGINE_META[cfg_engine]['label']} paused "
                     f"{self._mgr.pause_remaining(cfg_engine)}s after a failure — "
                     f"using {ENGINE_META[engine]['label']}")
-        log.info("play ch=%d engine=%s voice=%s speed=%s", self.ch_idx, engine, voice, speed)
+        log.info("play ch=%d engine=%s voice=%s speed=%s from=%d",
+                 self.ch_idx, engine, voice, speed, start_char)
 
-        cached = self._preload.get_playlist(self.ch_idx, engine, voice, speed)
+        cached = self._preload.get_entry(self.ch_idx, engine, voice, speed)
         if cached:
-            pl, timing_map = cached
-            log.info("preload: cache HIT ch=%d timing_events=%d", self.ch_idx, len(timing_map))
-            self.player.play_cached(pl, str(CACHE_DIR / self._preload.key(
-                self.ch_idx, engine, voice, speed)), len(text), speed, timing_map)
+            audio, meta = cached
+            log.info("preload: cache HIT ch=%d (%.0fs)", self.ch_idx, meta.get("dur", 0))
+            self.player.play_cached(audio, meta, text, speed, start_char)
         else:
             log.info("preload: cache MISS ch=%d — synthesizing live", self.ch_idx)
-            self.player.play(text, voice, speed, engine)
+            self.player.play(text, voice, speed, engine, start_char)
 
         if note:
             self.player.notice = note
 
         # Prime the next PRELOAD_AHEAD chapters in background
         self._preload.prime(self.chapters, self.ch_idx, engine, voice, speed)
+
+    # ── Actions (shared by keys, mouse, the control socket and MPRIS) ─────────
+
+    def _toast(self, msg: str, secs: float = 4.0):
+        home = str(Path.home())
+        self._toast_msg   = msg.replace(home, "~")
+        self._toast_until = time.time() + secs
+
+    def _toggle_play(self):
+        if self.player.state in ("playing", "paused"):
+            self.player.toggle_pause()
+            return
+        if self.player.state in ("loading", "generating"):
+            return                      # already starting: don't restart / lose the resume spot
+        start = self._resume_pos if self._resume_ch == self.ch_idx else 0
+        self._resume_pos, self._resume_ch = 0, -1
+        self._play(start)
+
+    def _change_chapter(self, delta: int):
+        t = self.ch_idx + delta
+        if 0 <= t < len(self.chapters):
+            self.player.stop()
+            self.ch_idx = t
+            self._invalidate()
+            self._play()
+
+    def _set_speed_index(self, idx: int):
+        idx = max(0, min(len(SPEEDS) - 1, idx))
+        was = self.player.state in ("playing", "paused", "loading", "generating")
+        self.cfg["speed_index"] = idx
+        save_config(self.cfg)
+        # Live retime: the audio is already synthesised, so mpv just changes
+        # speed (ffplay respawns at the same spot) — no re-synthesis, no re-billing.
+        # Only a chapter that is still loading is restarted.
+        if not self.player.set_speed(SPEEDS[idx]):
+            if was:
+                self.player.stop(); self._play()
+
+    def _skip(self, delta: int):
+        """Queue a sentence skip.  Rapid presses are coalesced (see _tick) so
+        holding the key doesn't spawn a seek per key-repeat."""
+        if self.player.state not in ("playing", "paused"):
+            return
+        if not self._skip_pending:
+            self._skip_first = time.time()
+        self._skip_pending += delta
+        self._skip_ts = time.time()
+
+    def _apply_skip(self):
+        d, self._skip_pending = self._skip_pending, 0
+        if d:
+            self.player.skip(d)
+
+    SLEEP_STEPS = (None, 15, 30, 45, 60, "chapter")
+
+    def _apply_sleep(self, spec):
+        self._sleep_spec = spec
+        if spec is None:
+            self._sleep = None
+            self._toast("Sleep timer off")
+        elif spec == "chapter":
+            self._sleep = {"mode": "chapter"}
+            self._toast("Sleep timer: stop at the end of this chapter")
+        else:
+            self._sleep = {"mode": "time", "until": time.time() + spec * 60}
+            self._toast(f"Sleep timer: {spec} min")
+
+    def _cycle_sleep(self):
+        steps = self.SLEEP_STEPS
+        i = steps.index(self._sleep_spec) if self._sleep_spec in steps else 0
+        self._apply_sleep(steps[(i + 1) % len(steps)])
+
+    def _sleep_label(self) -> str:
+        s = self._sleep
+        if not s:
+            return ""
+        if s["mode"] == "chapter":
+            return "☾ end of chapter"
+        left = max(0, int(s["until"] - time.time()))
+        return f"☾ {left // 60}:{left % 60:02d}"
+
+    def _save_resume(self):
+        p = self.player
+        if p.state in ("playing", "paused") and p.hl_sentence:
+            self.cfg.setdefault("resume", {})[self._bm_key] = {
+                "chapter": self.ch_idx, "pos": int(p.hl_sentence[0])}
+            save_config(self.cfg)
+        self._resume_saved = time.time()
+
+    @staticmethod
+    def _fmt_clock(secs: float) -> str:
+        s = max(0, int(secs + 0.5))
+        return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+    @staticmethod
+    def _fmt_left(secs: float) -> str:
+        m = max(0, int(secs / 60 + 0.5))
+        if m == 0:
+            return "<1m"
+        return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m}m"
+
+    def _book_eta(self) -> float:
+        """Estimated wall-clock seconds left in the whole book at the current
+        speed, from this chapter's measured chars-per-second (0 = unknown)."""
+        p = self.player
+        if p.state not in ("playing", "paused") or p.duration <= 0 or p.chapter_len <= 0:
+            return 0.0
+        cps  = p.chapter_len / p.duration
+        done = (self._cum_chars[self.ch_idx - 1] if self.ch_idx > 0 else 0) + int(p.est_char_pos)
+        return max(0.0, (self._cum_chars[-1] - done) / cps / max(0.01, p.speed))
+
+    def _kb_label(self, action: str) -> str:
+        return _key_label(self._kb_strings.get(action, ""))
+
+    # ── Remote control ───────────────────────────────────────────────────────
+
+    def ctl_status(self) -> dict:
+        p = self.player
+        spd = max(0.01, p.speed)
+        title = self.chapters[self.ch_idx][0] if 0 <= self.ch_idx < len(self.chapters) else ""
+        return {"state": p.state, "chapter": self.ch_idx + 1, "chapters": len(self.chapters),
+                "title": title, "file": self.filename,
+                "position": round(p.raw_pos / spd, 1), "duration": round(p.duration / spd, 1),
+                "speed": SPEEDS[self.cfg["speed_index"]], "engine": self.cfg.get("engine"),
+                "player": p.backend_name, "sleep": self._sleep_label()}
+
+    def _exec_ctl(self, cmd: str):
+        parts = cmd.strip().split()
+        if not parts:
+            return
+        name, arg = parts[0].lower(), (parts[1].lower() if len(parts) > 1 else "")
+        p = self.player
+        log.info("ctl: %s", cmd)
+        if name == "toggle":
+            self._toggle_play()
+        elif name == "play":
+            if p.state == "paused":
+                p.toggle_pause()
+            elif p.state != "playing":
+                self._toggle_play()
+        elif name == "pause":
+            if p.state == "playing":
+                p.toggle_pause()
+        elif name == "stop":
+            p.stop()
+        elif name == "next":
+            self._change_chapter(+1)
+        elif name == "prev":
+            self._change_chapter(-1)
+        elif name == "skip-fwd":
+            self._skip(+1)
+        elif name == "skip-back":
+            self._skip(-1)
+        elif name == "speed-up":
+            self._set_speed_index(self.cfg["speed_index"] + 1)
+        elif name == "speed-down":
+            self._set_speed_index(self.cfg["speed_index"] - 1)
+        elif name == "sleep":
+            if arg in ("", "off"):
+                self._apply_sleep(None)
+            elif arg == "chapter":
+                self._apply_sleep("chapter")
+            elif arg.isdigit() and int(arg) > 0:
+                self._apply_sleep(int(arg))
+        elif name == "export":
+            self._export_chapter()
+
+    def _start_services(self):
+        try:
+            c = ControlServer(self)
+            if c.start_server():
+                self._ctl = c
+            else:
+                self._ctl_err = c.error
+        except Exception:
+            log.exception("control socket failed")
+        try:
+            m = MprisService(self)
+            m.start()
+            self._mpris = m
+        except Exception:
+            log.exception("MPRIS failed")
+
+    def _stop_services(self):
+        try:
+            if self._ctl:
+                self._ctl.close()
+            if self._mpris:
+                self._mpris.stop()
+        except Exception:
+            log.exception("service shutdown")
+
+    def _tick(self):
+        """Per-iteration housekeeping: coalesced skips, remote commands,
+        sleep timer, resume position, toast expiry."""
+        now = time.time()
+        if self._skip_pending and (now - self._skip_ts > 0.15 or now - self._skip_first > 0.4):
+            self._apply_skip()
+        while True:
+            try:
+                cmd = self._ctl_q.get_nowait()
+            except queue.Empty:
+                break
+            self._exec_ctl(cmd)
+        if self._sleep and self._sleep["mode"] == "time" and now >= self._sleep["until"]:
+            st = self.player.state
+            if st in ("loading", "generating"):
+                pass                    # next chapter still synthesising: pause once it starts
+            else:
+                self._sleep = None
+                self._sleep_spec = None
+                if st == "playing":
+                    self.player.toggle_pause()
+                self._toast("Sleep timer: paused" if st == "playing" else "Sleep timer ended", 10)
+        if self.player.state in ("playing", "paused") and now - self._resume_saved > 15:
+            self._save_resume()
+        if self._toast_msg and now > self._toast_until:
+            self._toast_msg = ""
+
+    # ── Export ───────────────────────────────────────────────────────────────
+
+    def _export_dir(self) -> Path:
+        d = self.cfg.get("export_dir") or str(Path.home() / "Music" / "readaloud")
+        return Path(os.path.expanduser(d))
+
+    @staticmethod
+    def _safe_name(s: str) -> str:
+        return re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", s).strip() or "untitled"
+
+    def _export_chapter(self):
+        """Save the current chapter as an mp3 (uses the cached synthesis when warm)."""
+        if self._exporting:
+            self._toast("An export is already running…"); return
+        ch = self.ch_idx
+        title, text = self.chapters[ch]
+        engine, voice = self._resolve_engine()
+        stem = Path(self.filename).stem
+        self._exporting = True
+        self._toast(f"Exporting chapter {ch + 1}…", 600)
+
+        def work():
+            tmp = None
+            try:
+                got = self._preload.get_entry(ch, engine, voice, 1.0)
+                if got:
+                    srcf = got[0]
+                else:
+                    tmp = tempfile.mkdtemp(prefix="readaloud_export_")
+                    res = synthesize_chapter(text, engine, voice, tmp, threading.Event())
+                    srcf = res[0]
+                d = self._export_dir() / self._safe_name(stem)
+                d.mkdir(parents=True, exist_ok=True)
+                dest = d / f"{ch + 1:04d} - {self._safe_name(title)[:80]}.mp3"
+                meta = ["-metadata", f"title={title}", "-metadata", f"album={stem}",
+                        "-metadata", f"track={ch + 1}"]
+                codec = ["-c", "copy"] if srcf.endswith(".mp3") else ["-c:a", "libmp3lame", "-q:a", "4"]
+                r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", srcf] + codec + meta + [str(dest)],
+                                   capture_output=True, timeout=600)
+                if r.returncode != 0:                       # no mp3 encoder: keep the wav
+                    dest = dest.with_suffix(Path(srcf).suffix)
+                    shutil.copy(srcf, dest)
+                self._toast(f"Exported → {dest}", 10)
+            except Exception as e:
+                log.exception("export failed")
+                self._toast(f"Export failed: {e}", 10)
+            finally:
+                self._exporting = False
+                if tmp:
+                    shutil.rmtree(tmp, ignore_errors=True)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _export_quotes(self):
+        quotes = self.cfg.get("quotes", {}).get(self._bm_key, [])
+        if not quotes:
+            self._toast("No quotes to export"); return
+        stem = Path(self.filename).stem
+        try:
+            d = self._export_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            path = d / f"{self._safe_name(stem)} - quotes.md"
+            lines = [f"# Quotes — {stem}", ""]
+            for q in quotes:
+                lines += [f"> {q['text']}", f"> — *{q.get('title', '')}*", ""]
+            path.write_text("\n".join(lines), encoding="utf-8")
+            self._toast(f"Quotes exported → {path}", 10)
+        except OSError as e:
+            self._toast(f"Export failed: {e}", 10)
 
     # ── Text helpers ──────────────────────────────────────────────────────────
 
@@ -2392,7 +3482,12 @@ class TUI:
                 or self._t_align != align
                 or self._t_width != width):
             _, text = self.chapters[self.ch_idx]
-            self._tlines  = wrap_text(text, max(4, width - 2), align)
+            self._tlines, self._tmeta = wrap_text_map(text, max(4, width - 2), align)
+            starts, idxs = [], []
+            for i, (s, _lead, _clen) in enumerate(self._tmeta):
+                if s >= 0:
+                    starts.append(s); idxs.append(i)
+            self._tl_starts, self._tl_lineidx = starts, idxs
             self._t_ch    = self.ch_idx
             self._t_align = align
             self._t_width = width
@@ -2400,14 +3495,52 @@ class TUI:
             self._snake_scroll = 0
         return self._tlines
 
-    def _char_to_line(self, pos, lines):
-        total = 0
-        for i, l in enumerate(lines):
-            total += len(l.strip()) + 1
-            if total >= pos:
-                return i
-        return len(lines) - 1
+    def _pos_to_line(self, pos: int) -> int:
+        """Index of the wrapped line that contains source offset `pos`."""
+        if not self._tl_starts:
+            return 0
+        k = max(0, bisect.bisect_right(self._tl_starts, pos) - 1)
+        return self._tl_lineidx[k]
 
+    def _compute_hl(self) -> int:
+        """Fill self._hl_spans for this frame and return the line to keep in
+        view (-1 when nothing is highlighted).  Edge TTS has real word events:
+        the sentence is tinted and the spoken WORD gets the solid highlight.
+        Other engines highlight the sentence itself."""
+        self._hl_spans = []
+        p = self.player
+        if not (self._highlight and p.state in ("playing", "paused") and self._tlines):
+            return -1
+        sent, word = p.hl_sentence, p.hl_word
+        if not sent:
+            return -1
+        if word:
+            self._hl_spans = [(sent[0], sent[1], "sent"), (word[0], word[1], "hl")]
+            return self._pos_to_line(word[0])
+        self._hl_spans = [(sent[0], sent[1], "hl")]
+        return self._pos_to_line(sent[0])
+
+    def _paint_line(self, y: int, x: int, w: int, lidx: int):
+        """Draw wrapped line `lidx`, then overlay the highlight on exactly the
+        part of it that is being spoken."""
+        line = self._tlines[lidx]
+        if not line:
+            return
+        lines   = self._tlines
+        is_head = (lidx == 0 or not lines[lidx - 1].strip())
+        self._sa(y, x, line[:w],
+                 self._cp("accent", bold=True) if is_head else self._cp("normal"))
+        if not self._hl_spans:
+            return
+        src, lead, clen = self._tmeta[lidx]
+        if src < 0:
+            return
+        lend = src + clen
+        for (s, e, name) in self._hl_spans:
+            a, b = max(s, src), min(e, lend)
+            if b > a:
+                seg = line[lead + (a - src): lead + (b - src)]
+                self._sa(y, x + lead + (a - src), seg, self._cp(name, bold=True))
 
     # ── Reading scenario detection ────────────────────────────────────────────
 
@@ -2444,21 +3577,37 @@ class TUI:
 
     def run(self):
         curses.curs_set(0)
-        self.scr.timeout(200)
+        self.scr.timeout(120)
         curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
-        while self.running:
+        self._start_services()
+        if self._resume_pos > 0:
+            self._toast(f"Resume: chapter {self.ch_idx + 1} — {self._kb_label('play_pause')} "
+                        f"continues, {self._kb_label('play_chapter')} restarts it", 12)
+        try:
+            while self.running:
+                try:
+                    self._draw()
+                except Exception:
+                    log.exception("draw error")
+                self.scr.timeout(50 if self._skip_pending else 120)
+                key = self.scr.getch()
+                try:
+                    if key == curses.KEY_MOUSE:
+                        self._handle_mouse()
+                    else:
+                        self._handle_key(key)
+                except Exception:
+                    log.exception("key error key=%d", key)
+                try:
+                    self._tick()
+                except Exception:
+                    log.exception("tick error")
+        finally:
+            self._stop_services()
             try:
-                self._draw()
+                self.player.stop()
             except Exception:
-                log.exception("draw error")
-            key = self.scr.getch()
-            try:
-                if key == curses.KEY_MOUSE:
-                    self._handle_mouse()
-                else:
-                    self._handle_key(key)
-            except Exception:
-                log.exception("key error key=%d", key)
+                pass
 
     # ── Draw dispatcher ───────────────────────────────────────────────────────
 
@@ -2498,6 +3647,8 @@ class TUI:
                 self._draw_rp_quotes(rpl, rpw, hh, ch)
 
         self._draw_footer(W, H, fh)
+        if self._help:
+            self._draw_help(H, W)
         if self._debug:
             self._draw_debug(H, W)
         self.scr.refresh()
@@ -2532,42 +3683,87 @@ class TUI:
         right   = f"[{rp_ind}] {nav_ind}  {tn}  {self.ch_idx+1}/{len(self.chapters)}  "
         self._sa(0, 0,                              title, self._cp("hdr", bold=True))
         self._sa(0, max(len(title)+2, W-len(right)-1), right, self._cp("hdr", bold=True))
-        self._sa(1, 0, BOX["h"]*(W-1), self._cp("accent"))
-
-        vname  = _eff_voice or "—"
-        speed  = SPEEDS[self.cfg["speed_index"]]
-        state  = self.player.state
-        # F5 animation
+        # ── Rows 1-2: centred status tab ─────────────────────────────────────
+        #   row 1 :        ╭──────────────────────────────╮
+        #   row 2 : ───────╯  ▶ PLAYING │ [Edge TTS] voice │ Speed │ Align │ Z · PAGE · HL · S1  ╰───────
+        # The tab sits in the middle of the window whatever the panels / scenario,
+        # and row 2 doubles as the rule that separates the header from the
+        # chapter list, the reading window and the right panel.
+        ac, dim, nrm = self._cp("accent"), self._cp("dim"), self._cp("normal")
+        state = self.player.state
         if state == "generating":
             self.player._tick_anim()
-            icon = self.player.anim_frame
+            glyph = self.player.anim_frame.split()[0]
         else:
-            icon = STATE_ICONS.get(state, "○")
-        sc = {"playing":    self._cp("playing", bold=True),
-              "loading":    self._cp("dim",     bold=True),
-              "generating": self._cp("dim",     bold=True),
-              "paused":     self._cp("accent",  bold=True),
-              "error":      self._cp("err",     bold=True),
-              "done":       self._cp("ok"),
-              "idle":       self._cp("normal")}.get(state, self._cp("normal"))
-        zi   = self.cfg.get("zoom", ZOOM_DEFAULT)
-        albl = self.cfg.get("align","left").capitalize()
-        auto = {"off": "─────", "creep": "CREEP↓", "page": "PAGE↓"}.get(
-            self._autoscroll, "─────")
-        hl_l = "HL" if self._highlight else "hl"
-        dbg  = " DBG" if self._debug else ""
-        scn  = f" S{self._reading_scenario()}"
-        if state == "generating":
-            state_lbl = self.player.anim_frame
-        else:
-            state_lbl = f"{icon} {state.upper():<10}"
-        sub = (f"  {state_lbl}"
-               f"  [{elabel}] {vname:<14}"
-               f"  Speed:{speed:.2f}×"
-               f"  Align:{albl:<6}"
-               f"  Z{zi+1}/{len(ZOOM_LEVELS)}"
-               f"  {auto}  {hl_l}{dbg}{scn}")
-        self._sa(2, 0, sub, sc)
+            glyph = STATE_ICONS.get(state, "○")
+        pill = (f" {glyph} {state.upper()} ",
+                {"playing":    self._cp("sel", bold=True),
+                 "paused":     self._cp("hl",  bold=True),
+                 "loading":    self._cp("dim", bold=True),
+                 "generating": self._cp("dim", bold=True),
+                 "error":      self._cp("err", bold=True) | curses.A_REVERSE,
+                 "done":       self._cp("ok",  bold=True)}.get(state, dim))
+
+        zi = self.cfg.get("zoom", ZOOM_DEFAULT)
+        auto_lbl, auto_attr = {"off":   ("AUTO off", dim),
+                               "creep": ("CREEP↓", self._cp("accent", bold=True)),
+                               "page":  ("PAGE↓",  self._cp("accent", bold=True))}.get(
+                                   self._autoscroll, ("AUTO off", dim))
+        disp = [(f"Z{zi+1}/{len(ZOOM_LEVELS)}", nrm), (" · ", dim), (auto_lbl, auto_attr),
+                (" · ", dim),
+                ("HL" if self._highlight else "hl",
+                 self._cp("ok", bold=True) if self._highlight else dim),
+                (" · ", dim), (f"S{self._reading_scenario()}", dim)]
+        if self._debug:
+            disp += [(" · ", dim), ("DBG", self._cp("playing", bold=True))]
+
+        vname = _eff_voice or "—"
+        speed = SPEEDS[self.cfg["speed_index"]]
+        albl  = self.cfg.get("align", "left").capitalize()
+        eng_attr = self._cp("online" if ENGINE_META.get(engine, {}).get("type") == "online"
+                            else "offline", bold=True)
+        g_pill  = [pill]
+        g_eng   = [(f"[{elabel}]", eng_attr)]
+        g_engv  = g_eng + [(" ", nrm), (vname, nrm)]
+        g_speed = [("Speed ", dim), (f"{speed:.2f}×", self._cp("playing", bold=True))]
+        g_align = [("Align ", dim), (albl, nrm)]
+        sep = (" │ ", dim)
+
+        def gw(g):
+            return sum(len(t) for t, _ in g)
+
+        def tw(gs):
+            return sum(gw(g) for g in gs) + len(sep[0]) * (len(gs) - 1)
+
+        # richest set that fits; narrow terminals drop the display toggles first,
+        # then alignment, speed, the voice name, the engine
+        cands = [[g_pill, g_engv, g_speed, g_align, disp],
+                 [g_pill, g_engv, g_speed, g_align],
+                 [g_pill, g_engv, g_speed],
+                 [g_pill, g_eng, g_speed],
+                 [g_pill, g_eng],
+                 [g_pill]]
+        groups = cands[-1]
+        for c in cands:
+            if tw(c) + 4 <= W - 3:
+                groups = c
+                break
+        inner = min(tw(groups), max(4, W - 7))
+        total = inner + 4
+        x0    = max(0, (W - 1 - total) // 2)
+        self._sa(1, x0, BOX["tl"] + BOX["h"] * (total - 2) + BOX["tr"], ac)
+        self._sa(2, 0, BOX["h"] * (W - 1), ac)
+        self._sa(2, x0, "╯" + " " * (total - 2) + "╰", ac)
+        x = x0 + 2
+        room = x0 + total - 2
+        for gi, g in enumerate(groups):
+            if gi:
+                self._sa(2, x, sep[0], sep[1]); x += len(sep[0])
+            for t, a_ in g:
+                t = t[:max(0, room - x)]
+                if t:
+                    self._sa(2, x, t, a_)
+                x += len(t)
 
     # ── Left nav (chapters) ───────────────────────────────────────────────────
 
@@ -2629,29 +3825,50 @@ class TUI:
             if suffix:
                 self._sa(y, inner_w, suffix, self._cp("dim"))
 
+    # ── Auto-scroll (shared by all three scenarios) ───────────────────────────
+
+    def _autoscroll_to(self, hl: int, scroll: int, vis: int, maxs: int) -> int:
+        """New scroll offset keeping line `hl` comfortably in view."""
+        if hl < 0 or self._autoscroll == "off":
+            return scroll
+        mg = 3
+        if self._autoscroll == "creep":
+            if hl < scroll + mg:
+                return max(0, hl - mg)
+            if hl >= scroll + vis - mg:
+                return min(maxs, scroll + 1)
+        elif self._autoscroll == "page":
+            if hl < scroll + mg:
+                return max(0, hl - mg)
+            if hl >= scroll + vis - mg:
+                return min(maxs, hl - mg)
+        return scroll
+
     # ── SCENARIO 1: Single bordered reading column ────────────────────────────
     # Triggered when BOTH panels are visible (tight space sandwiched between them).
     # Draws a rounded box around the text area with symmetric padding.
 
     def _draw_text_scenario1(self, left: int, width: int, top: int, height: int):
         """1-page: bordered reading box, symmetric padding, full content area."""
-        if width < 8: return
+        if width < 12:
+            if not self._narrow_warned:
+                self._narrow_warned = True
+                self._toast(f"No room for text — hide the chapter list ({self._kb_label('toggle_nav')}) "
+                            f"or close the panel ({self._kb_label('close_panel')})", 10)
+            return
+        self._narrow_warned = False
 
         zm     = ZOOM_LEVELS[self.cfg.get("zoom", ZOOM_DEFAULT)]
-        # Inner margins: horizontal zoom padding + 2 for box border
         pad_x  = zm + 2
         pad_y  = 1
         box_x  = left + zm
         box_w  = max(8, width - zm * 2)
         box_h  = height
 
-        # Draw rounded border
         ac = self._cp("accent", bold=True)
-        # Top border with chapter title
         ch_title, _ = self.chapters[self.ch_idx]
         title_str = f" {ch_title} "
         border_top = BOX["tl"] + BOX["h"] * (box_w - 2) + BOX["tr"]
-        # Embed title in top border
         if len(title_str) < box_w - 4:
             mid = (box_w - len(title_str)) // 2
             border_top = (BOX["tl"] + BOX["h"] * (mid - 1) +
@@ -2665,49 +3882,26 @@ class TUI:
             self._sa(top + r, box_x,           BOX["v"], ac)
             self._sa(top + r, box_x + box_w - 1, BOX["v"], ac)
 
-        # Inner text area
         inner_x = box_x + pad_x
         inner_w = max(4, box_w - pad_x * 2)
-        inner_h = box_h - 2   # minus top and bottom border rows
-        inner_top = top + pad_y + 1  # +1 for top border row
+        inner_h = box_h - 2
+        inner_top = top + pad_y + 1
 
         lines = self._get_lines(inner_w)
-        vis   = inner_h - pad_y  # leave bottom padding
+        vis   = inner_h - pad_y
         maxs  = max(0, len(lines) - vis)
         self.view_scroll = min(self.view_scroll, maxs)
 
-        hl = -1
-        if self._highlight and self.player.state in ("playing", "paused"):
-            hl = self._char_to_line(self.player.est_char_pos, lines)
-            if self._autoscroll == "creep":
-                mg = 3
-                if hl < self.view_scroll + mg:
-                    self.view_scroll = max(0, hl - mg)
-                elif hl >= self.view_scroll + vis - mg:
-                    self.view_scroll = min(maxs, self.view_scroll + 1)
-            elif self._autoscroll == "page":
-                mg = 3
-                if hl < self.view_scroll + mg:
-                    self.view_scroll = max(0, hl - mg)
-                elif hl >= self.view_scroll + vis - mg:
-                    self.view_scroll = min(maxs, hl - mg)
+        hl = self._compute_hl()
+        self.view_scroll = self._autoscroll_to(hl, self.view_scroll, vis, maxs)
 
         for row in range(vis):
             lidx = self.view_scroll + row
             y    = inner_top + row
             if y >= top + box_h - 1: break
             if lidx >= len(lines): break
-            line = lines[lidx]
-            if not line: continue
-            is_head = (lidx == 0 or (lidx > 0 and not lines[lidx-1].strip()))
-            if lidx == hl:
-                self._sa(y, inner_x, line.ljust(inner_w)[:inner_w], self._cp("hl", bold=True))
-            elif is_head:
-                self._sa(y, inner_x, line[:inner_w], self._cp("accent", bold=True))
-            else:
-                self._sa(y, inner_x, line[:inner_w], self._cp("normal"))
+            self._paint_line(y, inner_x, inner_w, lidx)
 
-        # Scroll % in bottom-right of box
         if len(lines) > vis:
             pct = int(self.view_scroll / max(1, maxs) * 100)
             self._sa(top + box_h - 1, box_x + box_w - 6,
@@ -2715,15 +3909,13 @@ class TUI:
 
     # ── SCENARIO 2: Two snake-flow columns ────────────────────────────────────
     # Triggered when exactly ONE panel is visible.
-    # Text fills left column then continues in right column (snake-flow).
 
     def _draw_text_scenario2(self, left: int, width: int, top: int, height: int, W: int):
         """2-page snake layout: text flows left col → right col."""
         if width < 16: return
 
         zm     = ZOOM_LEVELS[self.cfg.get("zoom", ZOOM_DEFAULT)]
-        # Divider in the centre of the text area
-        col_w  = (width - 1) // 2   # each column width (1 col for divider)
+        col_w  = (width - 1) // 2
         col_pad = max(0, zm)
         inner_w = max(4, col_w - col_pad * 2 - 1)
 
@@ -2732,62 +3924,42 @@ class TUI:
         div_x  = left + col_w
 
         lines = self._get_lines(inner_w)
-        vis_rows = height - 1   # one row for chapter title at top
+        vis_rows = height - 1
 
-        # Draw divider
         ch_title, _ = self.chapters[self.ch_idx]
         self._sa(top, left, f" ── {ch_title} "[:width-1], self._cp("accent", bold=True))
         for r in range(vis_rows):
             self._sa(top + 1 + r, div_x, BOX["v"], self._cp("accent"))
 
-        # Column headers
         self._sa(top, col1_x, "① ", self._cp("dim"))
         self._sa(top, col2_x, "② ", self._cp("dim"))
 
-        total_vis  = vis_rows * 2   # total visible lines across both columns
+        total_vis  = vis_rows * 2
         maxs       = max(0, len(lines) - total_vis)
         self._snake_scroll = min(self._snake_scroll, maxs)
 
-        hl = -1
-        if self._highlight and self.player.state in ("playing", "paused"):
-            hl = self._char_to_line(self.player.est_char_pos, lines)
-            if self._autoscroll == "creep":
-                mg = 3
-                if hl < self._snake_scroll + mg:
-                    self._snake_scroll = max(0, hl - mg)
-                elif hl >= self._snake_scroll + total_vis - mg:
-                    self._snake_scroll = min(maxs, self._snake_scroll + 1)
-            elif self._autoscroll == "page":
-                mg = 3
-                if hl < self._snake_scroll + mg:
-                    self._snake_scroll = max(0, hl - mg)
-                elif hl >= self._snake_scroll + total_vis - mg:
-                    self._snake_scroll = min(maxs, hl - mg)
+        hl = self._compute_hl()
+        self._snake_scroll = self._autoscroll_to(hl, self._snake_scroll, total_vis, maxs)
 
         self._render_snake_columns(
-            lines, top + 1, vis_rows,
+            top + 1, vis_rows,
             [(col1_x, inner_w), (col2_x, inner_w)],
-            self._snake_scroll, hl
-        )
+            self._snake_scroll)
 
-        # Scroll %
         if len(lines) > total_vis:
             pct = int(self._snake_scroll / max(1, maxs) * 100)
             self._sa(top, left + width - 6, f"{pct:3d}%", self._cp("dim"))
 
     # ── SCENARIO 3: Three snake-flow columns ──────────────────────────────────
     # Triggered when NEITHER panel is visible (maximum available width).
-    # Text flows col1 → col2 → col3 (snake-flow across 3 columns).
 
     def _draw_text_scenario3(self, left: int, width: int, top: int, height: int, W: int):
         """3-page snake layout: text flows across 3 equal columns."""
         if width < 24: return
 
         zm     = ZOOM_LEVELS[self.cfg.get("zoom", ZOOM_DEFAULT)]
-        # 3 columns with 2 dividers
-        # Width budget: width - 2 dividers
         col_w   = (width - 2) // 3
-        col_pad = max(0, zm // 2)   # gentler zoom for 3-col — less aggressive padding
+        col_pad = max(0, zm // 2)
         inner_w = max(4, col_w - col_pad * 2 - 1)
 
         col1_x  = left + col_pad
@@ -2802,12 +3974,10 @@ class TUI:
         ch_title, _ = self.chapters[self.ch_idx]
         self._sa(top, left, f" ── {ch_title} "[:width-1], self._cp("accent", bold=True))
 
-        # Dividers
         for r in range(vis_rows):
             self._sa(top + 1 + r, div1_x, BOX["v"], self._cp("accent"))
             self._sa(top + 1 + r, div2_x, BOX["v"], self._cp("accent"))
 
-        # Column markers
         self._sa(top, col1_x, "① ", self._cp("dim"))
         self._sa(top, col2_x, "② ", self._cp("dim"))
         self._sa(top, col3_x, "③ ", self._cp("dim"))
@@ -2816,27 +3986,13 @@ class TUI:
         maxs       = max(0, len(lines) - total_vis)
         self._snake_scroll = min(self._snake_scroll, maxs)
 
-        hl = -1
-        if self._highlight and self.player.state in ("playing", "paused"):
-            hl = self._char_to_line(self.player.est_char_pos, lines)
-            if self._autoscroll == "creep":
-                mg = 3
-                if hl < self._snake_scroll + mg:
-                    self._snake_scroll = max(0, hl - mg)
-                elif hl >= self._snake_scroll + total_vis - mg:
-                    self._snake_scroll = min(maxs, self._snake_scroll + 1)
-            elif self._autoscroll == "page":
-                mg = 3
-                if hl < self._snake_scroll + mg:
-                    self._snake_scroll = max(0, hl - mg)
-                elif hl >= self._snake_scroll + total_vis - mg:
-                    self._snake_scroll = min(maxs, hl - mg)
+        hl = self._compute_hl()
+        self._snake_scroll = self._autoscroll_to(hl, self._snake_scroll, total_vis, maxs)
 
         self._render_snake_columns(
-            lines, top + 1, vis_rows,
+            top + 1, vis_rows,
             [(col1_x, inner_w), (col2_x, inner_w), (col3_x, inner_w)],
-            self._snake_scroll, hl
-        )
+            self._snake_scroll)
 
         if len(lines) > total_vis:
             pct = int(self._snake_scroll / max(1, maxs) * 100)
@@ -2844,30 +4000,16 @@ class TUI:
 
     # ── Snake column renderer (shared by S2 and S3) ───────────────────────────
 
-    def _render_snake_columns(self, lines: list, top: int, vis_rows: int,
-                              columns: list, scroll: int, hl: int):
-        """
-        Render lines into N columns sequentially (snake-flow).
-        columns: list of (x_pos, inner_width) tuples.
-        scroll:  starting line index in `lines`.
-        hl:      highlighted line index (absolute in `lines`), or -1.
-        """
+    def _render_snake_columns(self, top: int, vis_rows: int, columns: list, scroll: int):
+        """Render lines into N columns sequentially (snake-flow).
+        columns: list of (x_pos, inner_width) tuples; scroll: first line index."""
+        n = len(self._tlines)
         for col_idx, (cx, cw) in enumerate(columns):
             for row in range(vis_rows):
                 lidx = scroll + col_idx * vis_rows + row
-                y    = top + row
-                if lidx >= len(lines):
+                if lidx >= n:
                     break
-                line = lines[lidx]
-                if not line:
-                    continue
-                is_head = (lidx == 0 or (lidx > 0 and not lines[lidx - 1].strip()))
-                if lidx == hl:
-                    self._sa(y, cx, line.ljust(cw)[:cw], self._cp("hl", bold=True))
-                elif is_head:
-                    self._sa(y, cx, line[:cw], self._cp("accent", bold=True))
-                else:
-                    self._sa(y, cx, line[:cw], self._cp("normal"))
+                self._paint_line(top + row, cx, cw, lidx)
 
     # ── Right panel: voices (engine + voice sub-sections) ────────────────────
 
@@ -2999,9 +4141,113 @@ class TUI:
 
     # ── Footer ────────────────────────────────────────────────────────────────
 
+    def _key_hints(self) -> list:
+        """The keys worth a permanent slot, most important first, laid out in
+        columns of three (column-major); the full reference is one keypress
+        away (help overlay)."""
+        lab = self._kb_label
+        return [(lab("play_pause"),   "play / pause"),
+                (lab("help"),         "all keys"),
+                (f"{lab('next_chapter')}/{lab('prev_chapter')}", "next / prev chapter"),
+                (f"{lab('skip_back')} / {lab('skip_fwd')}",      "skip sentence"),
+                (lab("goto_chapter"), "goto chapter"),
+                (lab("search"),       "find chapter"),
+                (lab("cycle_speed"),  "cycle speed"),
+                (lab("panel_voices"), "voices"),
+                (lab("play_chapter"), "play chapter"),
+                (lab("text_search"),  "search text"),
+                (lab("sleep_timer"),  "sleep timer"),
+                (lab("export"),       "export mp3")]
+
+    @staticmethod
+    def _wrap_w(msg: str, w: int, max_lines: int) -> list:
+        w = max(8, w)
+        return [seg for seg in (msg[i * w:(i + 1) * w] for i in range(max_lines)) if seg]
+
+    @staticmethod
+    def _ell(msg: str, w: int) -> str:
+        w = max(4, w)
+        return msg if len(msg) <= w else msg[:w - 1] + "…"
+
+    # Footer left block variants, widest first: (bar width, detail level).
+    # Level 2 = full text, 1 = shortened text, 0 = minimal.
+    _FOOT_VARIANTS = ((24, 2), (20, 2), (16, 2), (14, 1), (12, 1), (10, 0), (8, 0))
+    _FOOT_TXT      = {2: 24, 1: 16, 0: 10}      # width of the free-text rows
+    _FOOT_LABELS   = {True:  ("Book", "Progress", "Chapter", "Time Elapsed"),
+                      False: ("Book", "Left",     "Chapter", "Time")}
+
+    def _footer_layout(self, W: int, fh: int) -> dict:
+        """Decide how the footer shares its width.  The labelled progress block
+        on the left is laid out first and the key box takes what is left, so the
+        two can never overlap: prefer the debug/ESC button, then at least two key
+        columns, then the widest progress bars.  Leftover room is spread over the
+        key columns so the box is centred and fills its space."""
+        wide   = W >= 100
+        labw   = 12 if wide else 7
+        sep    = " : " if wide else ": "
+        blk    = labw + len(sep)
+        hints  = self._key_hints()
+        rows_k = max(1, min(3, fh - 3))
+        groups = [hints[i:i + rows_k] for i in range(0, len(hints), rows_k)]
+        cw     = [max(len(f"[{k}] {t}") for k, t in g) + 1 for g in groups]
+        btn_w  = 11
+
+        def cols_fit(avail: int) -> int:
+            n, used = 0, 1
+            for w in cw:
+                if used + w + 1 > avail:
+                    break
+                used += w + 1
+                n += 1
+            return n
+
+        def lw_of(bw, lvl):
+            return 2 + blk + max(bw + 13, self._FOOT_TXT[lvl])
+
+        pick = None
+        for want in (min(2, len(cw)), 1):
+            for btn in (True, False):
+                for bw, lvl in self._FOOT_VARIANTS:
+                    lw    = lw_of(bw, lvl)
+                    avail = W - lw - 2 - (btn_w + 3 if btn else 1)
+                    n     = cols_fit(avail)
+                    if n >= want:
+                        pick = (bw, lvl, lw, n, btn, avail)
+                        break
+                if pick:
+                    break
+            if pick:
+                break
+        widths = list(cw)
+        if pick is None:                           # very narrow: smallest bars, squeeze one column
+            bw, lvl = self._FOOT_VARIANTS[-1]
+            lw    = lw_of(bw, lvl)
+            avail = W - lw - 3
+            if avail >= 14:
+                n, widths[0] = 1, avail - 2
+            else:
+                n = 0
+            pick = (bw, lvl, lw, n, False, avail)
+        bw, lvl, lw, n, btn, avail = pick
+        lb     = lw + 2
+        rb     = W - (btn_w + 3 if btn else 1)
+        box_w  = (sum(widths[:n]) + n + 1) if n else 0
+        slack  = (rb - lb) - box_w - 8
+        if n and slack > 0:
+            add = min(slack // n, 8)
+            for i in range(n):
+                widths[i] += add
+            box_w = sum(widths[:n]) + n + 1
+        bx = lb + max(0, (rb - lb - box_w) // 2) if n else W
+        return {"rows": rows_k, "groups": groups[:n], "widths": widths[:n], "box_w": box_w,
+                "bx": bx, "bw": bw, "lvl": lvl, "lw": lw, "btn": btn, "btn_w": btn_w,
+                "wide": wide, "labw": labw, "sep": sep,
+                "left_w": (bx - 4) if n else (W - 4)}
+
     def _draw_footer(self, W, H, fh):
         y = H - fh
-        self._sa(y, 0, BOX["h"]*(W-1), self._cp("accent"))
+        ac, di, nrm = self._cp("accent"), self._cp("dim"), self._cp("normal")
+        self._sa(y, 0, BOX["h"]*(W-1), ac)
 
         # Azure quota warning rides on the footer's top border so it can never
         # collide with the status / error / notice text or the key box below.
@@ -3009,111 +4255,115 @@ class TUI:
         if ql:
             self._sa(y, 2, f" {ql[0]} ", ql[1])
 
-        # Key bindings: 4 columns, readable labels, symmetric layout
-        KEYS = [
-            ("Space",    "play / pause"),   ("Enter",    "play chapter"),
-            ("n",        "next chapter"),   ("p",        "prev chapter"),
-            ("g",        "goto chapter"),   ("s",        "cycle speed"),
-            ("\\",       "navigation"),     ("Tab",      "cycle focus"),
-            ("v",        "voices"),         ("B",        "bookmarks"),
-            ("b",        "add bookmark"),   ("q",        "quotes"),
-            ("c",        "save quote"),     ("f",        "search"),
-            ("a",        "text align"),     ("t",        "theme"),
-            ("h",        "highlight"),      ("z",        "auto-scroll"),
-            ("Bksp",     "close panel"),    ("C+scroll", "zoom"),
-            ("Esc",      "quit"),
-        ]
-        col_w   = 22   # [Space] = 7 chars key + 1 space + up to 14 for label
-        cols    = 4
-        rows_k  = (len(KEYS) + cols - 1) // cols
-        box_w   = col_w * cols + cols + 1   # cols+1 for borders + inter-col gaps
-        box_h   = rows_k + 2
+        L = self._footer_layout(W, fh)
+        bx, left_w, bw, lvl = L["bx"], max(8, L["left_w"]), L["bw"], L["lvl"]
+        labs, labw, sep = self._FOOT_LABELS[L["wide"]], L["labw"], L["sep"]
+        cx0 = 2 + labw + len(sep)                  # x of the "[" that opens a bar
+        cw  = max(bw + 13, self._FOOT_TXT[lvl])    # width of the value column
+        pl, st = self.player, self.player.state
+        total_ch = len(self.chapters)
+        self._cbar_y = -1
+        self._bar_y = -1
 
-        available_rows = fh - 1
-        if box_h > available_rows:
-            box_h  = available_rows
-            rows_k = box_h - 2
+        def label(row, name):
+            self._sa(y + row, 2, f"{name:<{labw}}{sep}", di)
 
-        bx = max(W//4, (W - box_w) // 2)
-        by = y + 1
+        # ── Left block — four labelled rows ──────────────────────────────────
+        #   Book          : [████░░░] 406/2336
+        #   Progress      : ≈ 380h 27m left in book
+        #   Chapter       : [██░░░░░]
+        #   Time Elapsed  : 8:11 / 11:37  −3:26
+        label(1, labs[0])
+        filled = int(self.ch_idx / max(1, total_ch - 1) * bw)
+        suf = f"] {self.ch_idx+1}/{total_ch}"
+        self._sa(y+1, cx0, "[" + "█"*filled + "░"*(bw-filled) + suf[:cw-bw-1], self._cp("playing"))
+        self._bar_y, self._bar_x0, self._bar_x1, self._bar_bw = y + 1, cx0 + 1, cx0 + 1 + bw, bw
 
-        if bx + box_w >= W - 14:
-            bx = max(2, W - box_w - 15)
+        label(2, labs[1])
+        parts = []
+        eta = self._book_eta()
+        if eta > 0:
+            parts.append({2: f"≈ {self._fmt_left(eta)} left in book",
+                          1: f"≈ {self._fmt_left(eta)} left",
+                          0: self._fmt_left(eta)}[lvl])
+        sl = self._sleep_label()
+        if sl:
+            parts.append(sl)
+        txt = "   ".join(parts)
+        if len(txt) > cw and parts:
+            txt = sl or parts[0]       # no room for both: the running timer wins
+        self._sa(y+2, cx0, txt[:left_w - cx0 + 2], di)
 
-        # Width available to the left of the key box for status / error text
-        left_w = max(12, bx - 4)
-
-        if self.player.state == "error" and self.player.error_msg:
-            msg = f"✗ {self.player.error_msg}"
-            for li in range(3):
-                seg = msg[li*left_w:(li+1)*left_w]
-                if seg:
-                    self._sa(y+1+li, 2, seg, self._cp("err", bold=True))
-        elif self.player.state in ("loading", "generating"):
-            total  = max(1, self.player.total_chunks)
-            done   = self.player.chunk_idx
-            bw     = min(28, W//3)
-            filled = int(done/total*bw)
-            bar    = "█"*filled + "░"*(bw-filled)
-            lbl    = self.player.anim_frame if self.player.state == "generating" else "◌"
-            self._sa(y+1, 2, f"{lbl} [{bar}] {done}/{total}",
-                     self._cp("dim", bold=True))
+        if st == "error" and pl.error_msg:
+            for li, seg in enumerate(self._wrap_w(f"✗ {pl.error_msg}", left_w, 3)):
+                self._sa(y + 3 + li, 2, seg, self._cp("err", bold=True))
+        elif st in ("loading", "generating"):
+            label(3, "Loading")
+            total = max(1, pl.total_chunks)
+            done  = pl.chunk_idx
+            lbw   = max(6, min(bw, left_w - cx0 - 8))
+            f2    = int(done / total * lbw)
+            self._sa(y+3, cx0, f"[{'█'*f2}{'░'*(lbw-f2)}] {done}/{total}", self._cp("dim", bold=True))
+            if st == "generating":
+                self._sa(y+4, cx0, pl.anim_frame, self._cp("dim", bold=True))
         else:
-            total_ch = len(self.chapters)
-            bw     = min(28, max(16, W // 6))
-            filled = int(self.ch_idx/max(1,total_ch-1)*bw)
-            bar    = "█"*filled + "░"*(bw-filled)
-            bar_label = f"Book [{bar}] {self.ch_idx+1}/{total_ch}"
-            self._sa(y+1, 2, bar_label, self._cp("playing"))
-            # Store bar geometry for mouse hit-testing (x range of the bar itself)
-            self._bar_y    = y + 1
-            self._bar_x0   = 6          # after "Book ["
-            self._bar_x1   = 6 + bw     # end of bar
-            self._bar_bw   = bw
+            label(3, labs[2])
+            label(4, labs[3])
+            active = pl.duration > 0 and st in ("playing", "paused")
+            spd  = max(0.01, pl.speed)
+            cur, dur = (pl.raw_pos / spd, pl.duration / spd) if active else (0.0, 0.0)
+            cfill = int(min(1.0, cur / dur) * bw) if dur else 0
+            self._sa(y+3, cx0, "[" + "█"*cfill + "░"*(bw-cfill) + "]", nrm)
+            if active:
+                c1, d1, r1 = self._fmt_clock(cur), self._fmt_clock(dur), self._fmt_clock(dur - cur)
+                self._sa(y+4, cx0, {2: f"{c1} / {d1}  −{r1}", 1: f"{c1} / {d1}",
+                                    0: f"−{r1}"}[lvl][:cw], nrm)
+                self._cbar_y, self._cbar_x0, self._cbar_bw = y + 3, cx0 + 1, bw
 
-        notice = self.player.notice
-        if notice and self.player.state in ("loading", "generating", "playing", "paused"):
-            nmsg = f"⚠ {notice}"
-            for li in range(2):
-                seg = nmsg[li*left_w:(li+1)*left_w]
-                if seg:
-                    self._sa(y+3+li, 2, seg, self._cp("playing", bold=True))
+        if not (st == "error" and pl.error_msg):
+            msg, mattr = "", nrm
+            if self._toast_msg:
+                msg, mattr = self._toast_msg, self._cp("accent", bold=True)
+            elif pl.notice and st in ("loading", "generating", "playing", "paused"):
+                msg, mattr = "⚠ " + pl.notice, self._cp("playing", bold=True)
+            if msg:
+                self._sa(y + 5, 2, self._ell(msg, left_w), mattr)
 
-        ac = self._cp("accent")
-        di = self._cp("dim")
+        # ── Key box (only when it fits next to the progress block) ───────────
+        if L["widths"]:
+            box_w, rows_k = L["box_w"], L["rows"]
+            box_h, by = rows_k + 2, y + 1
+            self._sa(by,          bx, BOX["tl"] + BOX["h"]*(box_w-2) + BOX["tr"], ac)
+            self._sa(by+box_h-1,  bx, BOX["bl"] + BOX["h"]*(box_w-2) + BOX["br"], ac)
+            for r in range(1, box_h-1):
+                self._sa(by+r, bx,           BOX["v"], ac)
+                self._sa(by+r, bx+1,         " " * (box_w-2), 0)     # clear: no stray text
+                self._sa(by+r, bx+box_w-1,   BOX["v"], ac)
+            cx = bx + 1
+            for grp, cwid in zip(L["groups"], L["widths"]):
+                for r, (k, action) in enumerate(grp):
+                    ry = by + 1 + r
+                    key_lbl = f"[{k}]"
+                    self._sa(ry, cx, key_lbl[:cwid], ac | curses.A_BOLD)
+                    room = cwid - len(key_lbl) - 1
+                    if room > 0:
+                        self._sa(ry, cx + len(key_lbl) + 1, action[:room], di)
+                cx += cwid + 1
 
-        self._sa(by,          bx, BOX["tl"] + BOX["h"]*(box_w-2) + BOX["tr"], ac)
-        self._sa(by+box_h-1,  bx, BOX["bl"] + BOX["h"]*(box_w-2) + BOX["br"], ac)
-        for r in range(1, box_h-1):
-            self._sa(by+r, bx,           BOX["v"], ac)
-            self._sa(by+r, bx+box_w-1,   BOX["v"], ac)
-
-        for r in range(rows_k):
-            for c in range(cols):
-                idx = r + c * rows_k
-                if idx >= len(KEYS): continue
-                k, action = KEYS[idx]
-                cx = bx + 1 + c * (col_w + 1)
-                ry = by + 1 + r
-                if ry >= by + box_h - 1: continue
-                key_lbl = f"[{k}]"
-                self._sa(ry, cx,                key_lbl,               ac | curses.A_BOLD)
-                self._sa(ry, cx+len(key_lbl)+1, action[:col_w-len(key_lbl)-2], di)
-
-        btn_w  = 11
-        rx     = W - btn_w - 2
-        if rx > bx + box_w + 1:
+        if L["btn"]:
+            btn_w = L["btn_w"]
+            rx, by = W - btn_w - 2, y + 1
             dbg_attr = self._cp("playing", bold=True) if self._debug else self._cp("accent", bold=True)
             dbg_lbl  = "? debug" if not self._debug else "? DEBUG"
-            self._sa(by,          rx, BOX["tl"] + BOX["h"]*(btn_w-2) + BOX["tr"], self._cp("accent"))
-            self._sa(by+1,        rx, BOX["v"], self._cp("accent"))
+            self._sa(by,          rx, BOX["tl"] + BOX["h"]*(btn_w-2) + BOX["tr"], ac)
+            self._sa(by+1,        rx, BOX["v"], ac)
             self._sa(by+1,        rx+1, f" {dbg_lbl} ".center(btn_w-2)[:btn_w-2], dbg_attr)
-            self._sa(by+1,        rx+btn_w-1, BOX["v"], self._cp("accent"))
-            self._sa(by+2,        rx, BOX["ml"] + BOX["h"]*(btn_w-2) + BOX["mr"], self._cp("accent"))
-            self._sa(by+3,        rx, BOX["v"], self._cp("accent"))
+            self._sa(by+1,        rx+btn_w-1, BOX["v"], ac)
+            self._sa(by+2,        rx, BOX["ml"] + BOX["h"]*(btn_w-2) + BOX["mr"], ac)
+            self._sa(by+3,        rx, BOX["v"], ac)
             self._sa(by+3,        rx+1, "[ ESC ]".center(btn_w-2)[:btn_w-2], self._cp("err", bold=True))
-            self._sa(by+3,        rx+btn_w-1, BOX["v"], self._cp("accent"))
-            self._sa(by+4,        rx, BOX["bl"] + BOX["h"]*(btn_w-2) + BOX["br"], self._cp("accent"))
+            self._sa(by+3,        rx+btn_w-1, BOX["v"], ac)
+            self._sa(by+4,        rx, BOX["bl"] + BOX["h"]*(btn_w-2) + BOX["br"], ac)
 
     def _quota_label(self, W: int):
         """(text, attr) for the footer quota warning, or None to stay hidden.
@@ -3157,9 +4407,9 @@ class TUI:
         p      = self.player
         bms    = self.cfg["bookmarks"].get(self._bm_key, [])
         H2, W2 = self.scr.getmaxyx()
-        dh     = min(19, max(6, H2 - 4))
+        dh     = min(21, max(6, H2 - 4))
         dy     = max(3, H2 - dh - 4)
-        dw     = min(80, W2 - 4)
+        dw     = min(86, W2 - 4)
         dx     = max(0, (W2 - dw) // 2)
 
         # Flood-fill interior with solid hdr background so nothing bleeds through
@@ -3189,21 +4439,24 @@ class TUI:
         _au, _aq = get_azure_usage().snapshot()
         az_dbg = (f"{_au:,}/{_aq:,} chars ({_au * 100 // _aq}%)" if _aq
                   else f"{_au:,} chars (no limit)")
+        ctl = (self._ctl.path if self._ctl else f"off ({self._ctl_err or 'unavailable'})")
+        mp  = ("active" if (self._mpris and self._mpris.active)
+               else f"off ({(self._mpris.error if self._mpris else '') or 'starting'})")
         rows = [
             f"  File       : {self.filename}",
             f"  Chapter    : {self.ch_idx+1}/{len(self.chapters)}  scroll={self.view_scroll}  snake={self._snake_scroll}",
             f"  Scenario   : {self._reading_scenario()}  nav={self.nav_visible}  rpanel={self.rpanel}",
-            f"  Player     : state={p.state}  chunk={p.chunk_idx}/{p.total_chunks}",
-            f"  Playback   : est_pos={p.est_char_pos}  ch_len={p.chapter_len}  cps={p._chars_per_sec:.1f}",
-            f"  Paused     : total_paused={p._paused_total:.1f}s",
+            f"  Player     : state={p.state}  backend={p.backend_name}  chunk={p.chunk_idx}/{p.total_chunks}",
+            f"  Playback   : raw={p.raw_pos:.1f}/{p.duration:.1f}s  speed={p.speed:.2f}×  char={p.est_char_pos}/{p.chapter_len}",
+            f"  Highlight  : sentence={p.hl_sentence}  word={p.hl_word}",
             f"  Engine     : {cfg_engine} → {engine}/{voice}  pause={pause}s",
             f"  Engines    : {eng_avail}",
             f"  Preload    : {pl_status or 'n/a'}",
             f"  Azure quota: {az_dbg}",
-            f"  Config     : speed={speed}×  "
-                           f"align={self.cfg.get('align')}  "
-                           f"zoom={self.cfg.get('zoom')}  "
-                           f"theme={self.cfg.get('theme')}",
+            f"  Config     : speed={speed}×  align={self.cfg.get('align')}  "
+                           f"zoom={self.cfg.get('zoom')}  theme={self.cfg.get('theme')}",
+            f"  Services   : ctl={ctl}  mpris={mp}",
+            f"  Sleep      : {self._sleep_label() or 'off'}   resume={self._resume_ch}:{self._resume_pos}",
             f"  Nav        : nav_vis={self.nav_visible}  rpanel={self.rpanel}  focus={self.focus}",
             f"  RP section : {self._rp_section}  engine_sel={self._engine_sel}  voice_sel={self._voice_sel}",
             f"  Autoscroll : {self._autoscroll}  Highlight: {self._highlight}",
@@ -3213,6 +4466,93 @@ class TUI:
         ]
         for i, row in enumerate(rows[:dh-2]):
             self._sa(dy+1+i, dx+1, row[:dw-2], self._cp("hdr"))
+
+    # ── Help overlay ──────────────────────────────────────────────────────────
+
+    def _help_blocks(self) -> list:
+        blocks = []
+        for title, items in HELP_SECTIONS:
+            rows = []
+            for it in items:
+                if it[0] is None:
+                    rows.append((it[1], it[2]))
+                else:
+                    rows.append((self._kb_label(it[0]), it[1]))
+            blocks.append((title, rows))
+        return blocks
+
+    def _draw_help(self, H, W):
+        blocks = self._help_blocks()
+        dw, dh = min(W - 4, 108), H - 4
+        if dw < 30 or dh < 6:
+            return
+        dx, dy = (W - dw) // 2, 2
+        inner_w = dw - 4
+        two  = inner_w >= 84
+        colw = (inner_w - 3) // 2 if two else inner_w
+        keyw = min(15, max(len(k) for _, rows in blocks for k, _ in rows))
+
+        def col_lines(bs):
+            out = []
+            for title, rows in bs:
+                out.append(("h", title, ""))
+                for k, lbl in rows:
+                    out.append(("r", k, lbl))
+                out.append(("b", "", ""))
+            return out
+
+        if two:
+            total = sum(len(r) + 2 for _, r in blocks)
+            left, right, acc = [], [], 0
+            for b in blocks:
+                (left if acc < total / 2 else right).append(b)
+                acc += len(b[1]) + 2
+            cols = [col_lines(left), col_lines(right)]
+        else:
+            cols = [col_lines(blocks)]
+
+        vis  = dh - 4
+        maxs = max(0, max(len(c) for c in cols) - vis)
+        self._help_scroll = max(0, min(self._help_scroll, maxs))
+
+        ac = self._cp("accent", bold=True)
+        for r in range(dh):
+            self._sa(dy + r, dx, " " * dw, self._cp("normal"))
+        self._sa(dy,        dx, BOX["tl"] + BOX["h"] * (dw - 2) + BOX["tr"], ac)
+        self._sa(dy + dh-1, dx, BOX["bl"] + BOX["h"] * (dw - 2) + BOX["br"], ac)
+        for r in range(1, dh - 1):
+            self._sa(dy + r, dx,          BOX["v"], ac)
+            self._sa(dy + r, dx + dw - 1, BOX["v"], ac)
+        self._sa(dy, dx + 3, " KEYS — readaloud ", self._cp("playing", bold=True))
+
+        for ci, lines in enumerate(cols):
+            cx = dx + 2 + ci * (colw + 3)
+            for r in range(vis):
+                li = self._help_scroll + r
+                if li >= len(lines):
+                    break
+                kind, a, b = lines[li]
+                y = dy + 2 + r
+                if kind == "h":
+                    self._sa(y, cx, a, self._cp("playing", bold=True))
+                elif kind == "r":
+                    self._sa(y, cx, f"{a:<{keyw}}", ac)
+                    self._sa(y, cx + keyw + 2, b[:max(0, colw - keyw - 2)], self._cp("normal"))
+        hint = " ↑↓ PgUp PgDn scroll   " + self._kb_label("help") + " / Esc close "
+        self._sa(dy + dh - 1, dx + max(2, dw - len(hint) - 3), hint, self._cp("dim"))
+
+    def _handle_help_key(self, key):
+        if (key in self._kb.get("help", []) or key in (27, curses.KEY_BACKSPACE, 127, 8)
+                or key in self._kb.get("close_panel", [])):
+            self._help = False
+        elif key == curses.KEY_UP:
+            self._help_scroll = max(0, self._help_scroll - 1)
+        elif key == curses.KEY_DOWN:
+            self._help_scroll += 1
+        elif key == curses.KEY_PPAGE:
+            self._help_scroll = max(0, self._help_scroll - 10)
+        elif key == curses.KEY_NPAGE:
+            self._help_scroll += 10
 
     # ── Mouse ─────────────────────────────────────────────────────────────────
 
@@ -3231,6 +4571,13 @@ class TUI:
         self._last_mouse = (f"x={mx} y={my} "
                             f"cu={bool(ctrl_scroll_up)} cd={bool(ctrl_scroll_down)} "
                             f"pu={bool(plain_up)} pd={bool(plain_down)}")
+
+        if self._help:                       # help overlay swallows the mouse; wheel scrolls it
+            if plain_up:
+                self._help_scroll = max(0, self._help_scroll - 3)
+            elif plain_down:
+                self._help_scroll += 3
+            return
 
         if ctrl_scroll_up:
             zi = self.cfg.get("zoom", ZOOM_DEFAULT)
@@ -3283,6 +4630,14 @@ class TUI:
                         self._play()
             return
 
+        # ── Chapter bar: left-click seeks inside the chapter (snaps to a sentence) ──
+        if (left_click and my == self._cbar_y
+                and self._cbar_x0 <= mx <= self._cbar_x0 + self._cbar_bw
+                and self.player.duration > 0):
+            ratio = max(0.0, min(1.0, (mx - self._cbar_x0) / max(1, self._cbar_bw - 1)))
+            self.player.seek_raw(ratio * self.player.duration, snap=True)
+            return
+
         if plain_up or plain_down:
             delta = -3 if plain_up else 3
             if self.rpanel and mx >= rpl:
@@ -3330,6 +4685,10 @@ class TUI:
         except Exception:
             self._last_key = str(key)
 
+        if self._help:                       # help overlay owns the keyboard
+            self._handle_help_key(key)
+            return
+
         if self.focus == "rpanel" and self.rpanel:
             if self._handle_rp_key(key):
                 return
@@ -3339,6 +4698,7 @@ class TUI:
         # ── Quit (Esc by default; user can remap via keybinds) — confirm first ──
         if kb(key, "quit"):
             if self._confirm_quit():
+                self._save_resume()
                 self._preload.invalidate()
                 self.player.stop(); self.running = False
             return
@@ -3368,39 +4728,38 @@ class TUI:
 
         # ── Playback ───────────────────────────────────────────────────────────
         if kb(key, "play_pause"):
-            if self.player.state in ("playing","paused"):
-                self.player.toggle_pause()
-            else:
-                self._play()
-            return
+            self._toggle_play(); return
 
         if kb(key, "play_chapter"):
+            self._resume_pos, self._resume_ch = 0, -1
             self.player.stop(); self._play(); return
 
         if kb(key, "next_chapter"):
-            if self.ch_idx < len(self.chapters)-1:
-                self.player.stop()
-                self.ch_idx += 1
-                self._invalidate(); self._play()
-            return
+            self._change_chapter(+1); return
 
         if kb(key, "prev_chapter"):
-            if self.ch_idx > 0:
-                self.player.stop()
-                self.ch_idx -= 1
-                self._invalidate(); self._play()
-            return
+            self._change_chapter(-1); return
+
+        if kb(key, "skip_fwd"):
+            self._skip(+1); return
+
+        if kb(key, "skip_back"):
+            self._skip(-1); return
 
         if kb(key, "cycle_speed"):
-            was = self.player.state in ("playing","paused","loading","generating")
-            self.cfg["speed_index"] = (self.cfg["speed_index"]+1) % len(SPEEDS)
-            save_config(self.cfg)
-            # Live retime: playing/paused audio is already synthesised, so just
-            # swap the atempo chain and keep the position (no re-synthesis, no
-            # re-billing).  Only a chapter still loading is restarted.
-            if not self.player.set_speed(SPEEDS[self.cfg["speed_index"]]):
-                if was: self.player.stop(); self._play()
-            return
+            self._set_speed_index((self.cfg["speed_index"] + 1) % len(SPEEDS)); return
+
+        if kb(key, "sleep_timer"):
+            self._cycle_sleep(); return
+
+        if kb(key, "help"):
+            self._help, self._help_scroll = True, 0; return
+
+        if kb(key, "export"):
+            self._export_chapter(); return
+
+        if kb(key, "text_search"):
+            self._search_text(); return
 
         # ── Navigation ─────────────────────────────────────────────────────────
         if kb(key, "toggle_nav"):
@@ -3614,6 +4973,8 @@ class TUI:
                     save_config(self.cfg)
                     log.info("quote deleted idx=%d", self.rp_sel)
                 return True
+            if key in (ord('e'), ord('E')):
+                self._export_quotes(); return True
             if key in self._kb.get("save_quote", []):
                 self._save_quote(); return True
 
@@ -3688,7 +5049,7 @@ class TUI:
                 idx, title = matches[ri]
                 ry = H - 3 - (max_res - 1 - ri)
                 attr = self._cp("sel", bold=True) if ri == sel else self._cp("normal")
-                line = f"  ch{idx+1:>4}  {title}"
+                line = f"  {title}"
                 self._sa(ry, 0, " "*(W-1), attr)
                 self._sa(ry, 0, line[:W-1], attr)
             self.scr.move(H-2, len(prompt)+len(buf))
@@ -3706,7 +5067,7 @@ class TUI:
                     self._play()
                     return
                 break
-            elif k == 27 or k in self._kb.get("close_panel", []):
+            elif k == 27:
                 break
             elif k == curses.KEY_UP:
                 sel = max(0, sel - 1)
@@ -3719,33 +5080,95 @@ class TUI:
         self._search_query = buf
         curses.curs_set(0)
 
+    # ── Full-text search inline prompt ───────────────────────────────────────
+
+    def _search_text(self):
+        """Search the TEXT of the whole book (from the current chapter onward,
+        wrapping round); Enter jumps there and plays from that sentence."""
+        H, W = self.scr.getmaxyx()
+        if self._lower is None:
+            self._lower = [t.lower() for _, t in self.chapters]
+        curses.curs_set(1)
+        prompt = " Search text: "
+        buf, sel = "", 0
+        n = len(self.chapters)
+        order = list(range(self.ch_idx, n)) + list(range(0, self.ch_idx))
+
+        def _hits(query):
+            q = query.lower()
+            out = []
+            if len(q) < 3:
+                return out
+            for ci in order:
+                low = self._lower[ci]
+                p, cnt = low.find(q), 0
+                while p != -1 and cnt < 3:
+                    out.append((ci, p)); cnt += 1
+                    p = low.find(q, p + len(q))
+                if len(out) >= 200:
+                    break
+            return out
+
+        hits = []
+        while True:
+            hits = _hits(buf)
+            self._sa(H-2, 0, " "*(W-1), self._cp("ftr"))
+            note = "" if len(buf) >= 3 else "  (3+ letters)"
+            self._sa(H-2, 0, prompt + buf + note, self._cp("ftr", bold=True))
+            max_res = min(6, len(hits))
+            for ri in range(max_res):
+                ci, p = hits[ri]
+                t = self.chapters[ci][1]
+                snip = " ".join(t[max(0, p - 24): p + len(buf) + 40].split())
+                title = self.chapters[ci][0][:22]
+                attr = self._cp("sel", bold=True) if ri == sel else self._cp("normal")
+                ry = H - 3 - (max_res - 1 - ri)
+                self._sa(ry, 0, " "*(W-1), attr)
+                self._sa(ry, 0, f"  {title:<22}  …{snip}…"[:W-1], attr)
+            self.scr.move(H-2, min(W-2, len(prompt) + len(buf)))
+            self.scr.refresh()
+
+            k = self.scr.getch()
+            if k in (curses.KEY_ENTER, 10, 13):
+                if hits and sel < len(hits):
+                    ci, p = hits[sel]
+                    curses.curs_set(0)
+                    self.player.stop()
+                    self.ch_idx = ci
+                    self._invalidate()
+                    self._play(start_char=p)
+                    return
+                break
+            elif k == 27:
+                break
+            elif k == curses.KEY_UP:
+                sel = max(0, sel - 1)
+            elif k == curses.KEY_DOWN:
+                sel = min(max(0, len(hits)-1), sel + 1)
+            elif k in (curses.KEY_BACKSPACE, 127, 8):
+                buf = buf[:-1]; sel = 0
+            elif 32 <= k < 127:
+                buf += chr(k); sel = 0
+        curses.curs_set(0)
+
     # ── Save highlighted sentence as quote ────────────────────────────────────
 
     def _save_quote(self):
-        """Save the currently highlighted sentence to the quotes list."""
-        if self.player.state not in ("playing", "paused"):
+        """Save the sentence being read to the quotes list."""
+        p = self.player
+        if p.state not in ("playing", "paused") or not p.hl_sentence:
             return
         _, text = self.chapters[self.ch_idx]
-        lines = self._tlines
-        if not lines:
+        s, e = p.hl_sentence
+        quote_text = " ".join(text[s:e].split())
+        if not quote_text:
             return
-        hl = self._char_to_line(self.player.est_char_pos, lines)
-        # Walk back to sentence start, then collect until blank
-        i = hl
-        while i > 0 and lines[i-1].strip():
-            i -= 1
-        parts = []
-        while i < len(lines) and lines[i].strip():
-            parts.append(lines[i].strip())
-            i += 1
-        if not parts:
-            return
-        quote_text = " ".join(parts)
         ch_title, _ = self.chapters[self.ch_idx]
         quotes = self.cfg.setdefault("quotes", {}).setdefault(self._bm_key, [])
         if not any(q["text"] == quote_text for q in quotes):
             quotes.append({"text": quote_text, "chapter": self.ch_idx, "title": ch_title})
             save_config(self.cfg)
+            self._toast("Quote saved")
             log.info("quote saved ch=%d: %s…", self.ch_idx, quote_text[:40])
 
     # ── Right panel: quotes ───────────────────────────────────────────────────
@@ -3755,7 +5178,7 @@ class TUI:
         quotes  = self.cfg.get("quotes", {}).get(self._bm_key, [])
         label   = f" QUOTES ({len(quotes)})" + (" ←" if focused else "")
         self._sa(top,   left, label,          self._cp("accent", bold=True))
-        self._sa(top,   left+width-3, "Bksp", self._cp("dim"))
+        self._sa(top,   left+width-6, "Bksp", self._cp("dim"))
         self._sa(top+1, left, BOX["h"]*width, self._cp("accent"))
 
         if not quotes:
@@ -3763,7 +5186,7 @@ class TUI:
             self._sa(top+3, left+1, "While playing press c",   self._cp("dim"))
             self._sa(top+4, left+1, "to capture a sentence.",  self._cp("dim"))
         else:
-            visible = height - 6
+            visible = max(1, height - 9)
             if self.rp_sel < self.rp_scroll:
                 self.rp_scroll = self.rp_sel
             elif self.rp_sel >= self.rp_scroll + visible:
@@ -3771,18 +5194,16 @@ class TUI:
             for row in range(visible):
                 idx = self.rp_scroll + row
                 y   = top + 2 + row
-                if idx >= len(quotes) or y >= top + height - 3:
+                if idx >= len(quotes):
                     break
-                q       = quotes[idx]
-                snippet = q["text"][:width-6]
-                src     = f"ch{q['chapter']+1}"
+                snippet = quotes[idx]["text"][:max(1, width-2)]
                 is_sel  = (idx == self.rp_sel and focused)
                 attr    = self._cp("sel", bold=True) if is_sel else self._cp("normal")
-                self._sa(y, left, (f" {src} {snippet}").ljust(width)[:width], attr)
-            # Expanded preview of selected quote
+                self._sa(y, left, f" {snippet}".ljust(width)[:width], attr)
+            # Preview of the selected quote: its chapter title, then the full text
             if quotes and self.rp_sel < len(quotes):
                 q      = quotes[self.rp_sel]
-                wrap_w = width - 2
+                wrap_w = max(8, width - 2)
                 full   = q["text"]
                 wlines = []
                 while len(full) > wrap_w:
@@ -3793,10 +5214,12 @@ class TUI:
                 wlines.append(full)
                 py = top + 2 + min(visible, len(quotes))
                 self._sa(py, left, BOX["h"]*width, self._cp("dim"))
-                for li, wl in enumerate(wlines[:3]):
-                    self._sa(py+1+li, left+1, wl[:wrap_w], self._cp("playing"))
+                self._sa(py+1, left+1, str(q.get("title", ""))[:wrap_w], self._cp("accent", bold=True))
+                for li, wl in enumerate(wlines[:4]):
+                    if py + 2 + li < top + height - 1:
+                        self._sa(py+2+li, left+1, wl[:wrap_w], self._cp("playing"))
 
-        hint = " ↑↓:nav  d=del  c=save"
+        hint = " ↑↓:nav  d=del  e=export"
         self._sa(top+height-1, left, hint[:width], self._cp("dim"))
 
 
@@ -3865,12 +5288,16 @@ def pick_file(stdscr):
 def main():
     # Esc is the quit key — without this curses waits ~1s after Esc for an escape sequence
     os.environ.setdefault("ESCDELAY", "25")
+    if "--ctl" in sys.argv:                       # remote-control a running instance
+        sys.exit(ctl_main([a for a in sys.argv[1:] if a != "--ctl"]))
     check_deps()
     cfg = load_config()
+    set_player_pref(cfg.get("player", "auto"))
 
     # Initialise the backend manager early so scan happens before curses starts
     mgr = get_manager()
-    log.info("Available engines: %s", mgr.available_engines())
+    log.info("Available engines: %s  player: %s", mgr.available_engines(),
+             "mpv" if _want_mpv() else "ffplay")
     if not mgr.available_engines():
         print("\033[1;31m✗ No TTS engine available.\033[0m  Install at least one "
               "(edge-tts, azure, kokoro/pykokoro, piper) in the readaloud venv — see README.")
